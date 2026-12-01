@@ -10,6 +10,7 @@ import {
   confirmDisplaySetup,
   currentDisplayBindings,
   describeDisplays,
+  confirmedSetupFor,
   resolveV3,
   resolveSetupDisplayBindings,
   matchingSetups,
@@ -69,7 +70,7 @@ async function inspect() {
   if (!validation.valid) throw new Error(`configuration is invalid:\n${validation.errors.join('\n')}`);
   const selectedHardware = selectHardwareProfile(config, machine, hardware);
   const key = topologyKey(describeDisplays(snapshot, machine));
-  const confirmedSetup = machine.topologySelections?.[key] || null;
+  const confirmedSetup = confirmedSetupFor(snapshot, machine);
   const displayBindings = resolveSetupDisplayBindings(config, selectedHardware.id, confirmedSetup, snapshot, machine);
   const displays = describeDisplays(snapshot, machine, { includeIgnored: true, displayBindings });
   const setupCandidates = selectedHardware.id ? matchingSetups(config, selectedHardware.id, snapshot, machine) : [];
@@ -190,7 +191,7 @@ try {
     print({ dryRun: Boolean(flags['dry-run']), mutates: !flags['dry-run'], action: command, uuid, setup: resolved.setupId, topologyKey: resolved.topologyKey });
   } else if (command === 'activate') {
     const hardwareProfileId = value.machine.hardwareProfile;
-    const setupId = value.machine.topologySelections?.[value.topologyKey];
+    const setupId = confirmedSetupFor(value.snapshot, value.machine);
     if (!value.machine.hardwareProfileConfirmed || !hardwareProfileId) throw new Error('hardware profile has not been confirmed; run “spacewright setup confirm”');
     if (!setupId || !value.setupCandidates.includes(setupId)) throw new Error(`current topology “${value.topologyKey}” has not been confirmed; run “spacewright setup confirm”`);
     const bindingStatus = setupBindingStatus(value.config, hardwareProfileId, setupId, value.snapshot, value.machine, value.displayBindings);

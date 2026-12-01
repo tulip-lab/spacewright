@@ -1,3 +1,5 @@
+import { gridFrame } from './grid-geometry.mjs';
+
 // Pure adapter geometry: planning and verification use the same per-object grid.
 // App launch/reopen/native fullscreen recovery remains in explicit Fish adapters;
 // it requires rediscovery and a new plan before identities can be selected.
@@ -50,4 +52,49 @@ export function roleGrid(workspace, role, selected, index, roleSelections = {}) 
     return workspace.primaryAloneLayout?.find((item) => item.role === role)?.grid || configured;
   }
   return configured;
+}
+
+export function fittedFrame(frame, fit) {
+  if (!frame || !fit?.aspectRatio) return frame;
+  const w = Math.min(frame.w, frame.h * fit.aspectRatio);
+  const h = w / fit.aspectRatio;
+  return { x: Math.round(frame.x + (frame.w - w) / 2), y: Math.round(frame.y + (frame.h - h) / 2),
+    w: Math.floor(w), h: Math.floor(h) };
+}
+
+export function frameFits(frame, fit) {
+  return Boolean(frame && frame.w >= (fit.minWidth ?? 0) && frame.h >= (fit.minHeight ?? 0));
+}
+
+export function frameOverlap(a, b) {
+  const width = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
+  const height = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+  return width > 2 && height > 2 ? { width, height } : null;
+}
+
+export function overlapAllowed(layout, first, second) {
+  return layout.some(region => (region.role === first && region.overlapWith?.includes(second))
+    || (region.role === second && region.overlapWith?.includes(first)));
+}
+
+export function fitGroups(layout, roles, display) {
+  const groups = new Map();
+  for (const region of layout) {
+    if (!region.fit?.group || !roles[region.role]?.length) continue;
+    const regions = groups.get(region.fit.group) || [];
+    regions.push(region);
+    groups.set(region.fit.group, regions);
+  }
+  const result = new Map();
+  for (const regions of groups.values()) {
+    const fits = alternate => {
+      const frames = regions.map(region => fittedFrame(gridFrame(display, alternate ? region.fit.fallbackGrid : region.grid), region.fit));
+      return frames.every((frame, index) => frameFits(frame, regions[index].fit))
+        && frames.every((frame, index) => frames.slice(0, index).every((other, otherIndex) => !frameOverlap(frame, other)
+          || overlapAllowed(regions, regions[index].role, regions[otherIndex].role)));
+    };
+    const choice = fits(false) ? 'normal' : fits(true) ? 'fallback' : 'unavailable';
+    for (const region of regions) result.set(region.role, choice);
+  }
+  return result;
 }

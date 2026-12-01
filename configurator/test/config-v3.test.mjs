@@ -277,3 +277,20 @@ test('v3 lanes override migrated runtime display roles for compiled execution an
   assert.equal(runtime.display_roles[workspace.display_role].base_role,'wide');
   assert.equal(config.workspaces.coding.configurations.wide.runtime.displayRole,'primary');
 });
+
+
+test('the same confirmed Sidecar can rotate and retain its own lane', () => {
+  const config = starterV3();
+  const wide = { index: 1, uuid: 'WIDE', frame: { w: 1920, h: 1080 } };
+  const sidecar = { index: 2, uuid: 'IPAD', frame: { w: 768, h: 1024 } };
+  const local = machine('mac_mini', {}, {
+    displayKinds: { IPAD: 'sidecar', OTHER: 'sidecar' },
+    topologySelections: { 'external:wide+sidecar:wide': 'wide_sidecar' },
+    topologyBindings: { 'external:wide+sidecar:wide': { wide: 'WIDE', sidecar: 'IPAD' } }
+  });
+  const resolved = resolveV3(config, { machine: local, snapshot: snapshot([wide, sidecar]) });
+  assert.equal(resolved.setupId, 'wide_sidecar');
+  assert.equal(resolved.topologyKey, 'external:wide+sidecar:tall');
+  assert.equal(resolved.displayBindings.sidecar, 'IPAD');
+  assert.throws(() => resolveV3(config, { machine: local, snapshot: snapshot([wide, { ...sidecar, uuid: 'OTHER' }]) }), /confirmation/);
+});

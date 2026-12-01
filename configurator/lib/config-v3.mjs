@@ -52,9 +52,28 @@ export function displayBindingsForTopology(machine, key) {
   return machine.topologyBindings?.[key] ?? machine.displayBindings ?? {};
 }
 
+function confirmationKey(snapshot, machine) {
+  const displays = describeDisplays(snapshot, machine);
+  const key = topologyKey(displays);
+  if (machine.topologySelections?.[key]) return key;
+  const sidecars = displays.filter(display => display.kind === 'sidecar');
+  if (sidecars.length !== 1) return key;
+
+  // Keep the observed orientation in the execution topology key. Reuse a
+  // saved confirmation only for the same Sidecar and unchanged other lanes.
+  const comparable = topology => topology.replace(/sidecar:(wide|tall|square)/g, 'sidecar');
+  const keys = Object.keys(machine.topologySelections || {}).filter(saved => comparable(saved) === comparable(key)
+    && Object.values(displayBindingsForTopology(machine, saved)).includes(sidecars[0].uuid));
+  return keys.length === 1 ? keys[0] : key;
+}
+
+export function confirmedSetupFor(snapshot, machine) {
+  return machine.topologySelections?.[confirmationKey(snapshot, machine)] || null;
+}
+
 export function currentDisplayBindings(snapshot, machine) {
   return machine.topologyBindings
-    ? displayBindingsForTopology(machine, topologyKey(describeDisplays(snapshot, machine)))
+    ? displayBindingsForTopology(machine, confirmationKey(snapshot, machine))
     : machine.displayBindings ?? {};
 }
 
@@ -201,7 +220,7 @@ export function matchingSetups(config, hardwareProfileId, snapshot = {}, machine
   if (!profile || snapshot.unavailable) return [];
   const displayBindings = currentDisplayBindings(snapshot, machine);
   const actual = describeDisplays(snapshot, machine, { displayBindings });
-  const confirmedSetup = machine.topologySelections?.[topologyKey(actual)];
+  const confirmedSetup = confirmedSetupFor(snapshot, machine);
   return Object.entries(profile.setups || {}).filter(([id, setup]) => {
     const bindings = id === confirmedSetup
       ? resolveSetupDisplayBindings(config, hardwareProfileId, id, snapshot, machine) : displayBindings;
@@ -215,7 +234,7 @@ export function resolveSetupDisplayBindings(config, hardwareProfileId, setupId, 
   if (snapshot.unavailable || (snapshot.completeness && snapshot.completeness !== 'complete')
     || !machine.hardwareProfileConfirmed || machine.hardwareProfile !== hardwareProfileId) return saved;
   const displays = describeDisplays(snapshot, machine, { displayBindings: saved });
-  if (machine.topologySelections?.[topologyKey(displays)] !== setupId) return saved;
+  if (confirmedSetupFor(snapshot, machine) !== setupId) return saved;
   const setup = config.hardwareProfiles?.[hardwareProfileId]?.setups?.[setupId];
   if (!setup) return saved;
 
@@ -270,12 +289,13 @@ export function resolveV3(config, { machine = {}, hardware = {}, snapshot = {}, 
   if (requireConfirmation && !machine.hardwareProfileConfirmed) throw new Error(`hardware profile “${selectedHardware.id}” requires confirmation`);
   const key = topologyKey(describeDisplays(snapshot, machine));
   const candidates = matchingSetups(config, selectedHardware.id, snapshot, machine);
-  const saved = setupId || machine.topologySelections?.[key] || machine.activeSetup;
+  const confirmedSetup = confirmedSetupFor(snapshot, machine);
+  const saved = setupId || confirmedSetup || machine.activeSetup;
   let selectedSetup = saved && candidates.includes(saved) ? saved : null;
-  let source = selectedSetup ? (setupId ? 'requested' : machine.topologySelections?.[key] ? 'confirmed' : 'active') : 'detected';
+  let source = selectedSetup ? (setupId ? 'requested' : confirmedSetup ? 'confirmed' : 'active') : 'detected';
   if (!selectedSetup && candidates.length === 1) selectedSetup = candidates[0];
   if (!selectedSetup) throw new Error(`display setup is ${candidates.length ? 'ambiguous' : 'unmatched'} for topology “${key}”`);
-  if (requireConfirmation && machine.topologySelections?.[key] !== selectedSetup) throw new Error(`display setup “${selectedSetup}” for topology “${key}” requires confirmation`);
+  if (requireConfirmation && confirmedSetup !== selectedSetup) throw new Error(`display setup “${selectedSetup}” for topology “${key}” requires confirmation`);
   const displayBindings = resolveSetupDisplayBindings(config, selectedHardware.id, selectedSetup, snapshot, machine);
   const displays = describeDisplays(snapshot, machine, { displayBindings });
   const bindingStatus = setupBindingStatus(config, selectedHardware.id, selectedSetup, snapshot, machine, displayBindings);

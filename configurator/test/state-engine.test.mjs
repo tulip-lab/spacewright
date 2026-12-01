@@ -1,8 +1,9 @@
 import test from 'node:test';
-import {selectRole} from '../lib/window-policy.mjs';
+import { assertReplanSelections, selectRole } from '../lib/window-policy.mjs';
 import assert from 'node:assert/strict';
 import { buildDesiredState, buildExecutionPlan, captureWorkspace, compareState, layoutIssues, normalizeSnapshot } from '../lib/state-engine.mjs';
 import { compileV2, starterConfig, validateV2 } from '../lib/config-v2.mjs';
+import { sandboxWorkspace } from '../lib/finalization-policy.mjs';
 
 function fixture({ helperSpace = 1, helperX = 600 } = {}) {
   return normalizeSnapshot({
@@ -511,4 +512,140 @@ test('F3 invisible windows on another Space still participate in global identity
 for(const state of ['nativeFullscreen','minimized','sticky'])test(`F3 capture refuses unsupported ${state}`,()=>{
   const snapshot=fixture();snapshot.windows[1][state]=true;
   assert.throws(()=>captureWorkspace(snapshot,{mode:'solo'}),e=>e.code==='capture_unsupported');
+});
+
+
+test('adaptive canvas switches the whole group on a narrower usable display', () => {
+  const config = starterConfig();
+  const machine = { displayBindings: { primary: 'DISPLAY-PRIMARY' } };
+  config.workspaces.coding.variants.solo.layout = { type: 'canvas', regions: [
+    { role: 'editor', grid: '1:2:0:0:1:1', fit: { group: 'panels', minWidth: 550, fallbackGrid: '2:1:0:0:1:1' } },
+    { role: 'assistant', grid: '1:2:1:0:1:1', fit: { group: 'panels', minWidth: 460, fallbackGrid: '2:1:0:1:1:1' } }
+  ] };
+  const runtime = compileV2(config);
+  const planAt = width => {
+    const snapshot = fixture({ helperX: 500 });
+    snapshot.displays[0].frame.w = width;
+    snapshot.windows[0].frame.x = 20;
+    snapshot.windows[1].frame.x = 580;
+    const state = buildDesiredState(config, runtime, { kind: 'workspace', id: 'coding', mode: 'solo' }, snapshot);
+    return buildExecutionPlan(snapshot, state, compareState(snapshot, state, machine));
+  };
+  const grids = plan => plan.actions.filter(action => action.type === 'resize_window').map(action => action.grid);
+  assert.deepEqual(grids(planAt(1200)), ['1:2:0:0:1:1', '1:2:1:0:1:1']);
+  const compact = planAt(1000);
+  assert.deepEqual(grids(compact), ['2:1:0:0:1:1', '2:1:0:1:1:1']);
+  assert.ok(!compact.warnings.some(item => item.code === 'window_layout_overlap'));
+  assert.ok(!planAt(500).executable, 'the required member prevents partial movement when neither group fits');
+});
+
+
+test('a bounded replan accepts a unique selected replacement from the same process and Space', () => {
+  const old = { id: 10, workspaceId: 'coding', role: 'editor', app: 'Code', pid: 100, processFingerprint: 'code-process', space: 1 };
+  const context = window => ({
+    plan: { preconditions: { windows: [window] }, selectedWindows: [window],
+      workspaces: [{ workspaceId: 'coding', windows: [{ role: 'editor', required: true }] }] },
+    snapshot: { windows: [window], spaces: [{ uuid: 'A', index: 1 }, { uuid: 'B', index: 2 }] }
+  });
+  const replacement = { ...old, id: 20 };
+  assert.doesNotThrow(() => assertReplanSelections(context(old), context(replacement)));
+  assert.throws(() => assertReplanSelections(context(old), context({ ...replacement, processFingerprint: 'different-process' })), /selection or ownership/);
+  assert.throws(() => assertReplanSelections(context(old), context({ ...replacement, space: 2 })), /selection or ownership/);
+});
+
+test('configured aspect ratio centers an exact resize inside the assigned grid', () => {
+  const config = starterConfig();
+  const machine = { displayBindings: { primary: 'DISPLAY-PRIMARY' } };
+  config.workspaces.coding.variants.solo.layout = { type: 'canvas', regions: [
+    { role: 'editor', grid: '1:1:0:0:1:1', fit: { minWidth: 400, aspectRatio: 1.6 } }
+  ] };
+  const snapshot = fixture();
+  const state = buildDesiredState(config, compileV2(config), { kind: 'workspace', id: 'coding', mode: 'solo' }, snapshot);
+  const plan = buildExecutionPlan(snapshot, state, compareState(snapshot, state, machine));
+  assert.deepEqual(plan.actions.find(action => action.type === 'resize_window').geometry,
+    { move_abs: '0:75', resize_abs: '1200:750' });
+});
+
+
+test('Tall + Sidecar collects Sandbox windows on the external display without resizing', () => {
+  const fixtureState = fixture();
+  const snapshot = { ...fixtureState, displays: [
+    { index: 1, role: 'primary', uuid: 'MAIN', frame: { w: 1620, h: 2025 } },
+    { index: 2, role: 'sidecar', uuid: 'IPAD', frame: { w: 1314, h: 985 } }
+  ], windows: fixtureState.windows.map(window => ({ ...window, app: 'Finder' })) };
+  const desired = { target: { mode: 'tall' }, workspaces: [
+    { displayRole: 'primary', windows: [] }, { displayRole: 'sidecar', windows: [] }
+  ] };
+  const sandbox = sandboxWorkspace(snapshot, desired, {}, new Set(), { displayKinds: { IPAD: 'sidecar' } });
+  assert.equal(sandbox.displayRole, 'primary');
+  assert.deepEqual(sandbox.windows.map(window => window.windowId), [10, 11]);
+  assert.deepEqual(sandbox.layout, []);
+  const regular = sandboxWorkspace(snapshot, desired, {}, new Set());
+  assert.equal(regular.displayRole, 'sidecar');
+  assert.deepEqual(regular.layout.map(region => region.grid), ['1:2:0:0:1:1', '1:2:1:0:1:1']);
+});
+
+
+test('ambiguous workspace candidates are protected from Sandbox collection', () => {
+  const config = starterConfig();
+  const value = fixture({ helperX: 600 });
+  value.windows.push({ ...value.windows[1], id: 12 });
+  config.workspaces.coding.variants.solo.layout = { type: 'canvas', regions: [
+    { role: 'editor', grid: '1:2:0:0:1:1' }, { role: 'assistant', grid: '1:2:1:0:1:1' }
+  ] };
+  const state = buildDesiredState(config, compileV2(config), { kind: 'mode', mode: 'solo' }, value);
+  const comparison = compareState(value, state, { displayBindings: { primary: 'DISPLAY-PRIMARY' } });
+  assert.deepEqual(comparison.drifts.find(item => item.code === 'window_match_ambiguous').candidateWindowIds, [11, 12]);
+  assert.ok(!state.workspaces.some(workspace => workspace.workspaceId === '__sandbox'));
+});
+
+test('group fit accounts for each assigned window once and optional fit never moves an unfittable window', () => {
+  const config = starterConfig();
+  const value = fixture({ helperSpace: 2 });
+  const machine = { displayBindings: { primary: 'DISPLAY-PRIMARY' } };
+  config.workspaces.coding.windows.assistant.app = 'code';
+  config.workspaces.coding.variants.solo.layout = { type: 'canvas', regions: [
+    { role: 'editor', grid: '1:2:0:0:1:1', fit: { group: 'pair', minWidth: 500, fallbackGrid: '2:1:0:0:1:1' } },
+    { role: 'assistant', grid: '1:2:1:0:1:1', fit: { group: 'pair', minWidth: 1300, fallbackGrid: '2:1:0:1:1:1' } }
+  ] };
+  const plan = () => {
+    const state = buildDesiredState(config, compileV2(config), { kind: 'workspace', id: 'coding', mode: 'solo' }, value);
+    return buildExecutionPlan(value, state, compareState(value, state, machine));
+  };
+  assert.equal(plan().executable, true);
+  assert.ok(plan().actions.some(action => action.role === 'editor' && action.grid === '1:2:0:0:1:1'));
+  config.workspaces.coding.windows.assistant.app = 'chatgpt';
+  config.workspaces.coding.variants.solo.layout.regions[1].fit = { minWidth: 1300 };
+  const optional = plan();
+  assert.equal(optional.executable, true);
+  assert.ok(optional.warnings.some(drift => drift.code === 'window_region_too_small'));
+  assert.ok(!optional.actions.some(action => action.windowId === 11));
+  assert.ok(!optional.selectedWindows.some(window => window.id === 11));
+});
+
+test('only the specified canvas role pairs allow overlapping', () => {
+  const config = starterConfig(), value = fixture();
+  const roles = ['editor', 'assistant'];
+  const regions = roles.map(role => ({ role, grid: '1:1:0:0:1:1' }));
+  config.workspaces.coding.variants.solo.layout = { type: 'canvas', regions };
+  const overlaps = () => {
+    const state = buildDesiredState(config, compileV2(config), { kind: 'workspace', id: 'coding', mode: 'solo' }, value);
+    return compareState(value, state, { displayBindings: { primary: 'DISPLAY-PRIMARY' } }).drifts.filter(item => item.code === 'window_layout_overlap');
+  };
+  assert.equal(overlaps().length, 1);
+  regions[0].overlapWith = ['assistant'];
+  assert.equal(overlaps().length, 0);
+  regions[0].overlapWith = ['unknown'];
+  assert.equal(validateV2(config).valid, false);
+});
+
+
+test('a preferred title selects the meeting over the launcher without breaking ties', () => {
+  const [launcher, meeting] = fixture().windows.map((window, i) => ({
+    ...window, app: 'Zoom', space: i + 1, title: i === 0 ? 'Zoom Workplace' : 'Zoom Meeting'
+  }));
+  const role = { appNames: ['Zoom'], selector: { prefer_title: 'Zoom Meeting' } };
+  assert.deepEqual(selectRole([launcher, meeting], role, { targetSpace: 1 }).selected.map(w => w.id), [meeting.id]);
+  assert.equal(selectRole([launcher, meeting, { ...meeting, id: 77 }], role, { targetSpace: 1 }).ambiguous, true);
+  assert.deepEqual(selectRole([launcher], role).selected.map(w => w.id), [launcher.id]);
 });

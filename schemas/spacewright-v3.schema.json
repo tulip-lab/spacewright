@@ -136,6 +136,7 @@
         "non_empty_title": { "type": "boolean" },
         "title_include": { "type": "string" },
         "title_exclude": { "type": "string" },
+        "prefer_title": { "type": "string", "minLength": 1 },
         "role": { "type": "string", "minLength": 1 },
         "subrole": { "type": "string", "minLength": 1 }
       },
@@ -184,12 +185,15 @@
                   "grid": { "type": "string", "pattern": "^[0-9]+:[0-9]+:[0-9]+:[0-9]+:[0-9]+:[0-9]+$" },
                   "move_abs": { "type": "string" },
                   "resize_abs": { "type": "string" },
+                  "overlapWith": { "type": "array", "items": { "$ref": "#/$defs/id" } },
                   "fit": {
                     "type": "object",
                     "properties": {
                       "minWidth": { "type": "integer", "minimum": 1 },
                       "minHeight": { "type": "integer", "minimum": 1 },
-                      "fallbackGrid": { "type": "string", "pattern": "^[1-9][0-9]*:[1-9][0-9]*:[0-9]+:[0-9]+:[0-9]+:[0-9]+$" }
+                      "fallbackGrid": { "type": "string", "pattern": "^[1-9][0-9]*:[1-9][0-9]*:[0-9]+:[0-9]+:[0-9]+:[0-9]+$" },
+                      "group": { "$ref": "#/$defs/id" },
+                      "aspectRatio": { "type": "number", "exclusiveMinimum": 0 }
                     },
                     "anyOf": [{ "required": ["minWidth"] }, { "required": ["minHeight"] }],
                     "additionalProperties": false

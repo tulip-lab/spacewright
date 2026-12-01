@@ -166,15 +166,19 @@ function validateLayout(node, path, roles, errors, usedRoles, seen = new Set()) 
       else if (usedRoles.has(region.role)) errors.push(`${path}.regions[${index}].role places window role "${region.role}" more than once`);
       else usedRoles.add(region.role);
       const regionPath = `${path}.regions[${index}]`;
-      rejectUnknown(region, new Set(['role', 'grid', 'move_abs', 'resize_abs', 'fit']), regionPath, errors);
+      rejectUnknown(region, new Set(['role', 'grid', 'move_abs', 'resize_abs', 'fit', 'overlapWith']), regionPath, errors);
       const hasGrid = typeof region.grid === 'string' && /^[0-9]+:[0-9]+:[0-9]+:[0-9]+:[0-9]+:[0-9]+$/.test(region.grid);
       const hasAbsolute = typeof region.move_abs === 'string' || typeof region.resize_abs === 'string';
       if (!hasGrid && !hasAbsolute) errors.push(`${path}.regions[${index}] must define grid or absolute geometry`);
+      if (region.overlapWith !== undefined && (!Array.isArray(region.overlapWith)
+        || region.overlapWith.some(role => role === region.role || !node.regions.some(other => other.role === role)))) {
+        errors.push(`${regionPath}.overlapWith must name other roles in this canvas`);
+      }
       if (region.fit !== undefined) {
         const fit = region.fit;
         if (!object(fit)) errors.push(`${regionPath}.fit must be an object`);
         else {
-          rejectUnknown(fit, new Set(['minWidth', 'minHeight', 'fallbackGrid']), `${regionPath}.fit`, errors);
+          rejectUnknown(fit, new Set(['minWidth', 'minHeight', 'fallbackGrid', 'group', 'aspectRatio']), `${regionPath}.fit`, errors);
           const minimums = [fit.minWidth, fit.minHeight].filter(value => value !== undefined);
           if (!minimums.length || minimums.some(value => !Number.isSafeInteger(value) || value < 1)) {
             errors.push(`${regionPath}.fit must define a positive integer minWidth or minHeight`);
@@ -182,6 +186,12 @@ function validateLayout(node, path, roles, errors, usedRoles, seen = new Set()) 
           if (fit.fallbackGrid !== undefined && (typeof fit.fallbackGrid !== 'string'
             || !/^[1-9][0-9]*:[1-9][0-9]*:[0-9]+:[0-9]+:[0-9]+:[0-9]+$/.test(fit.fallbackGrid))) {
             errors.push(`${regionPath}.fit.fallbackGrid must be a grid with positive rows and columns`);
+          }
+          if (fit.group !== undefined && (!id(fit.group) || !fit.fallbackGrid || !hasGrid || hasAbsolute)) {
+            errors.push(`${regionPath}.fit.group requires a group id, grid and fallbackGrid without absolute geometry`);
+          }
+          if (fit.aspectRatio !== undefined && (!Number.isFinite(fit.aspectRatio) || fit.aspectRatio <= 0 || !hasGrid || hasAbsolute)) {
+            errors.push(`${regionPath}.fit.aspectRatio requires a positive ratio and grid without absolute geometry`);
           }
         }
       }
@@ -336,7 +346,7 @@ export function validateV2(config) {
     const roles = new Set(Object.keys(workspace?.windows || {}));
     for (const [role, window] of Object.entries(workspace?.windows || {})) {
       rejectUnknown(window, new Set(['app', 'required', 'ownership', 'cardinality', 'selector']), `${path}.windows.${role}`, errors);
-      rejectUnknown(window?.selector, new Set(['movable', 'visible', 'non_empty_title', 'title_include', 'title_exclude', 'role', 'subrole']), `${path}.windows.${role}.selector`, errors);
+      rejectUnknown(window?.selector, new Set(['movable', 'visible', 'non_empty_title', 'title_include', 'title_exclude', 'prefer_title', 'role', 'subrole']), `${path}.windows.${role}.selector`, errors);
       if (!id(role)) errors.push(`${path}.windows.${role} has an invalid id`);
       if (!config.apps[window.app]) errors.push(`${path}.windows.${role}.app references unknown app "${window.app}"`);
       if (typeof window.required !== 'boolean') errors.push(`${path}.windows.${role}.required must be boolean`);
@@ -344,6 +354,7 @@ export function validateV2(config) {
       if (window.cardinality != null && !['one', 'many'].includes(window.cardinality)) errors.push(`${path}.windows.${role}.cardinality is invalid`);
       for (const flag of ['movable', 'visible', 'non_empty_title']) if (window.selector?.[flag] != null && typeof window.selector[flag] !== 'boolean') errors.push(`${path}.windows.${role}.selector.${flag} must be boolean`);
       for (const field of ['title_include', 'title_exclude']) if (window.selector?.[field] != null && typeof window.selector[field] !== 'string') errors.push(`${path}.windows.${role}.selector.${field} must be a string`);
+      if (window.selector?.prefer_title !== undefined && (typeof window.selector.prefer_title !== 'string' || !window.selector.prefer_title.trim())) errors.push(`${path}.windows.${role}.selector.prefer_title must be a non-empty string`);
       for (const field of ['role', 'subrole']) if (window.selector?.[field] != null && (typeof window.selector[field] !== 'string' || !window.selector[field].trim())) errors.push(`${path}.windows.${role}.selector.${field} must be a non-empty string`);
     }
     if (!object(workspace?.variants)) errors.push(`${path}.variants must be an object`);
@@ -494,21 +505,36 @@ export function remapTallGrid(grid, topPercent = 50, mapCrossing = false) {
 }
 
 export function remapTallLayout(actions, topPercent = 50) {
-  const rectangles=actions.map(action=>{
-    if(!action.grid)return null;
-    const [rows,columns,x,y,width,height]=action.grid.split(':').map(Number);
-    return {left:x/columns,right:(x+width)/columns,top:y/rows,bottom:(y+height)/rows};
-  });
-  return actions.map((action,index)=>{
-    if(!action.grid)return action;
-    const rect=rectangles[index];
-    // Tiled neighbours share the same transformed edge. Detached centered
-    // overlays retain the historical geometry instead of being stretched.
-    const adjoining=rectangles.some((other,i)=>other && i!==index
-      && Math.min(rect.right,other.right)>Math.max(rect.left,other.left)
-      && (Math.abs(other.bottom-rect.top)<1e-9 || Math.abs(other.top-rect.bottom)<1e-9));
-    return {...action,grid:remapTallGrid(action.grid,topPercent,adjoining),
-      ...(action.fit?.fallbackGrid ? { fit: { ...action.fit, fallbackGrid: remapTallGrid(action.fit.fallbackGrid, topPercent) } } : {})};
+  const remapGrids = regions => {
+    const rectangles = regions.map(grid => {
+      if (!grid) return null;
+      const [rows, columns, x, y, width, height] = grid.split(':').map(Number);
+      return { left: x / columns, right: (x + width) / columns, top: y / rows, bottom: (y + height) / rows };
+    });
+    return regions.map((grid, index) => {
+      if (!grid) return grid;
+      const rect = rectangles[index];
+      // Tiled neighbours share the same transformed edge. Detached overlays
+      // retain their historical geometry.
+      const adjoining = rectangles.some((other, i) => other && i !== index
+        && Math.min(rect.right, other.right) > Math.max(rect.left, other.left)
+        && (Math.abs(other.bottom - rect.top) < 1e-9 || Math.abs(other.top - rect.bottom) < 1e-9));
+      return remapTallGrid(grid, topPercent, adjoining);
+    });
+  };
+  const grids = remapGrids(actions.map(action => action.grid));
+  const groups = new Map();
+  for (const action of actions) {
+    if (action.fit?.group && !groups.has(action.fit.group)) {
+      const group = action.fit.group;
+      groups.set(group, remapGrids(actions.map(region => region.fit?.group === group ? region.fit.fallbackGrid : null)));
+    }
+  }
+  return actions.map((action, index) => {
+    if (!action.grid) return action;
+    const fallbackGrid = action.fit?.fallbackGrid && (groups.get(action.fit.group)?.[index]
+      || remapTallGrid(action.fit.fallbackGrid, topPercent));
+    return { ...action, grid: grids[index], ...(fallbackGrid ? { fit: { ...action.fit, fallbackGrid } } : {}) };
   });
 }
 

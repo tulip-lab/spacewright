@@ -63,7 +63,20 @@ export function assertReplanSelections(before, after) {
   for (const old of before.plan.selectedWindows) {
     const role = before.plan.workspaces.find(workspace => workspace.workspaceId === old.workspaceId)?.windows.find(role => role.role === old.role);
     const current = after.plan.selectedWindows.find(window => window.id === old.id);
-    if (!current && (!role?.required || old.workspaceId === '__sandbox') && !after.snapshot.windows.some(window => window.id === old.id)) continue;
+    if (!current && !after.snapshot.windows.some(window => window.id === old.id)) {
+      const beforeRole = before.plan.selectedWindows.filter(window => window.workspaceId === old.workspaceId && window.role === old.role);
+      const afterRole = after.plan.selectedWindows.filter(window => window.workspaceId === old.workspaceId && window.role === old.role);
+      const replacements = afterRole.filter(window => !beforeRole.some(previous => previous.id === window.id));
+      if (!replacements.length && (!role?.required || old.workspaceId === '__sandbox')) continue;
+      // A uniquely selected replacement on the same Space is owned by the
+      // same role only if the original app process is still the same.
+      const previousWindow = before.snapshot.windows.find(window => window.id === old.id);
+      const originalSpace = before.snapshot.spaces.find(space => space.index === previousWindow?.space);
+      const replacement = replacements.length === 1 && after.snapshot.windows.find(window => window.id === replacements[0].id);
+      const replacementSpace = replacement && after.snapshot.spaces.find(space => space.index === replacement.space);
+      if (role && beforeRole.length === 1 && afterRole.length === 1 && originalSpace && replacementSpace?.uuid === originalSpace.uuid
+        && old.processFingerprint && sameWindowIdentity({ ...old, id: replacement.id }, replacement)) continue;
+    }
     if (!current || old.workspaceId !== current.workspaceId || old.role !== current.role || !sameWindowIdentity(old, current)) {
       throw new Error('planned window selection or ownership changed during automatic replan');
     }
@@ -98,9 +111,12 @@ export function selectorResult(window, desired) {
 export function selectRole(windows, desired, { used = [], targetSpace = null } = {}) {
   const usedIds = new Set(used);
   const eligible = windows.filter((w) => w.hasAxReference !== false && selectorResult(w, desired).matches && !usedIds.has(w.id)).sort((a,b) => a.id-b.id);
-  const preferred = eligible.filter((w) => w.space === targetSpace);
-  const ambiguous = (desired.cardinality || 'one') === 'one' && eligible.length > 1 && preferred.length !== 1;
-  return { eligible, preferred, ambiguous, selected: ambiguous ? [] : desired.cardinality === 'many' ? eligible : [preferred[0] || eligible[0]].filter(Boolean) };
+  const title = desired.selector?.prefer_title;
+  const titled = title ? eligible.filter(window => window.title.includes(title)) : [];
+  const candidates = titled.length ? titled : eligible;
+  const preferred = candidates.filter(window => window.space === targetSpace);
+  const ambiguous = desired.cardinality !== 'many' && candidates.length > 1 && preferred.length !== 1;
+  return { eligible, preferred, ambiguous, selected: ambiguous ? [] : desired.cardinality === 'many' ? eligible : [preferred[0] || candidates[0]].filter(Boolean) };
 }
 
 export function workspaceIsActive(snapshot, workspace) {
