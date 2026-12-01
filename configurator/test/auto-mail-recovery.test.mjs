@@ -7,7 +7,7 @@ import { processIdentities, processIdentity } from '../lib/execution-coordinator
 
 const machine = { displayBindings: { primary: 'D' } };
 function mailPlan({ recovered = false, attemptedRefresh = false, attemptedObservation = false, outlookWindowId = 11,
-  noOutlookWindow = false, outlookRunning = false, outlookRequired = false } = {}) {
+  noOutlookWindow = false, outlookRunning = false, outlookRequired = false, sameSpace = false, positioned = false, attemptedNative = false, tooltip = false, composer = false } = {}) {
   const config = starterConfig();
   config.apps.outlook = { name: 'Outlook', match: { appNames: ['Microsoft Outlook'] } };
   config.workspaces.coding.windows = {
@@ -28,10 +28,14 @@ function mailPlan({ recovered = false, attemptedRefresh = false, attemptedObserv
       { index: 2, uuid: 'O', display: 1, label: 'support_solo', type: 'float' }],
     windows: [
       { id: 10, pid: 100, app: 'Code', title: 'Editor', display: 1, space: 1,
-        frame: { x: 0, y: 0, w: recovered ? 500 : 1000, h: 800 }, 'can-move': true, 'can-resize': true },
-      ...(!noOutlookWindow ? [{ id: outlookWindowId, pid: 101, app: 'Microsoft Outlook', display: 1, space: 2,
-        frame: { x: 500, y: 0, w: 500, h: 800 }, 'has-ax-reference': recovered,
-        'can-move': recovered, 'can-resize': recovered }] : [])
+        frame: { x: 0, y: 0, w: recovered || positioned ? 500 : 1000, h: 800 }, 'can-move': true, 'can-resize': true },
+      ...(!noOutlookWindow ? [{ id: outlookWindowId, pid: 101, app: 'Microsoft Outlook', display: 1, space: sameSpace ? 1 : 2, processFingerprint: 'outlook-process',
+        frame: { x: sameSpace && !positioned ? 10 : 500, y: 0, w: 500, h: 800 }, 'has-ax-reference': recovered,
+        'can-move': recovered, 'can-resize': recovered }] : []),
+      ...(composer ? [{ id: 13, pid: 101, app: 'Microsoft Outlook', title: 'Compose', display: 1, space: 2,
+        frame: { x: 10, y: 10, w: 550, h: 550 }, 'can-move': true, 'can-resize': true }] : []),
+      ...(tooltip ? [{ id: 12, pid: 101, app: 'Microsoft Outlook', display: 1, space: 1, role: 'AXHelpTag',
+        frame: { x: 600, y: 10, w: 100, h: 21 }, 'has-ax-reference': true, 'can-resize': false }] : [])
     ]
   };
   const snapshot = normalizeSnapshot(raw, machine);
@@ -39,7 +43,8 @@ function mailPlan({ recovered = false, attemptedRefresh = false, attemptedObserv
   const runningApps = new Set(outlookRunning ? ['Microsoft Outlook'] : []);
   const attemptedOptionalWindows = new Set([
     ...(attemptedRefresh ? ['coding:helper:refresh_app'] : []),
-    ...(attemptedObservation ? ['coding:helper:observe_space'] : [])
+    ...(attemptedObservation ? ['coding:helper:observe_space'] : []),
+    ...(attemptedNative ? ['coding:helper:outlook_native_bounds'] : [])
   ]);
   const comparison = compareState(snapshot, desired, machine, { runningApps,attemptedOptionalWindows });
   const plan = buildExecutionPlan(snapshot, desired, comparison,
@@ -98,4 +103,37 @@ test('batched process identity matches individual verification and excludes miss
   const identities = await processIdentities([process.pid, process.pid, 2147483647]);
   assert.equal(identities.get(process.pid), await processIdentity(process.pid));
   assert.equal(identities.get(2147483647), null);
+});
+
+
+test('an AX-less Outlook in its mail Space reserves the split and can use native bounds', async () => {
+  const initial = mailPlan({ sameSpace: true, composer: true });
+  assert.equal(initial.plan.preparations[0].type, 'outlook_native_bounds');
+  assert.ok(!initial.plan.actions.some(a => a.type === 'resize_window' || a.windowId === 13));
+  assert.ok(!initial.plan.selectedWindows.some(w => w.id === 13));
+
+  const { snapshot, plan } = mailPlan({ sameSpace: true, attemptedRefresh: true, attemptedObservation: true });
+  assert.equal(plan.preparations.length, 1);
+  const [native] = plan.preparations;
+  assert.equal(native.type, 'outlook_native_bounds');
+  assert.equal(native.spaceUuid, 'S');
+  const [executable, args] = preparationCommand(native, snapshot);
+  assert.equal(executable, 'osascript');
+  assert.deepEqual(args.slice(-5), ['11', '500', '0', '1000', '800']);
+  assert.match(args.join(' '), /main window 1/);
+  const wrongSpace = { ...snapshot, windows: snapshot.windows.map(w => w.id === 11 ? { ...w, space: 2 } : w) };
+  assert.throws(() => preparationCommand(native, wrongSpace), /Space or display changed/);
+  const timedOut = await verifyPreparation(native, { discover: async () => snapshot, poll: async () => {}, delay: async () => {} });
+  assert.equal(timedOut.outcome, 'optional_unavailable');
+  const held = mailPlan({ sameSpace: true, attemptedRefresh: true, attemptedObservation: true, attemptedNative: true });
+  assert.equal(held.plan.preparations.length, 0);
+  assert.ok(!held.plan.actions.some(a => a.type === 'resize_window'));
+  assert.ok(held.plan.warnings.some(d => d.code === 'outlook_layout_held'));
+
+  const positioned = mailPlan({ sameSpace: true, positioned: true, tooltip: true });
+  assert.equal(positioned.plan.preparations.length, 0);
+  assert.ok(!positioned.plan.actions.some(a => a.type === 'resize_window'));
+  assert.equal(positioned.comparison.converged, true);
+  const verified = await verifyPreparation(native, { discover: async () => positioned.snapshot, poll: async () => {} });
+  assert.equal(verified.outcome, 'native_bounds_verified');
 });

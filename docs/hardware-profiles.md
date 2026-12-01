@@ -98,7 +98,12 @@ lanes, and workspace assignments.
 
 Sidecar is explicit because it is a semantic kind, not merely an orientation.
 A Sidecar setup can therefore select a different workspace configuration from
-an otherwise similar external-display setup.
+an otherwise similar external-display setup. A confirmed Sidecar can keep its role when
+its orientation changes and the other display roles are unchanged. Plans still
+pin the current topology and usable frame for the duration of execution.
+Reuse a single Sidecar workspace configuration across Wide + Sidecar and Tall +
+Sidecar. The display lane determines placement, while workspace grids and fit
+rules choose geometry on the display at run time.
 
 ## Workspace configurations
 

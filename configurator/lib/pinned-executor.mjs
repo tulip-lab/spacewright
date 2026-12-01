@@ -1,6 +1,6 @@
 import { sameWindowIdentity } from './recovery.mjs';
 import { windowOccupiesSpace } from './finalization-policy.mjs';
-import { selectorResult,assertWindowCensus } from './window-policy.mjs';
+import { selectorResult,assertWindowCensus,WINDOWS_CHANGED } from './window-policy.mjs';
 import { geometryMatches } from './state-engine.mjs';
 
 export async function confirmPendingMutation(verify, discover, {poll, check, delay=ms=>new Promise(resolve=>setTimeout(resolve,ms))}) {
@@ -27,7 +27,12 @@ export function validatePlanObjects(plan,snapshot) {
   }
   for(const expected of plan.selectedWindows) {
     const current=snapshot.windows.find(w=>w.id===expected.id);
-    if(!sameWindowIdentity(expected,current) || !selectorResult(current,{windowId:expected.id,appNames:[expected.app],selector:expected.selector}).matches)throw new Error('fixed object precondition changed; replan required');
+    if (!sameWindowIdentity(expected, current) || !selectorResult(current, {
+      windowId: expected.id, appNames: [expected.app], selector: expected.selector
+    }).matches) {
+      const code = !current || sameWindowIdentity(expected, current) ? WINDOWS_CHANGED : undefined;
+      throw Object.assign(new Error('fixed object precondition changed; replan required'), { code });
+    }
   }
   return snapshot;
 }
@@ -83,6 +88,16 @@ async function restoreResizeFocus(query, target, returnTo, mutate) {
   }
 }
 
+function resizeFocusContext(snapshot, space) {
+  const visible = snapshot.spaces.filter(candidate => candidate.display === space.display && candidate.visible);
+  const focused = snapshot.spaces.filter(candidate => candidate.focused);
+  if (visible.length !== 1 || focused.length !== 1 || focused[0].ignoredDisplay) return null;
+  const target = focusAnchor(snapshot, space);
+  const returnTo = [...new Map([...visible, ...focused].map(item => [item.uuid, focusAnchor(snapshot, item)])).values()];
+  for (const anchor of returnTo) resolveFocusAnchor(snapshot, anchor);
+  return { target, returnTo };
+}
+
 async function resizeWithFocusRetry({ before, resolve, apply, query, discover, mutate, retry, keepFocus }, allowFocusRetry) {
   try {
     await apply(before);
@@ -90,12 +105,9 @@ async function resizeWithFocusRetry({ before, resolve, apply, query, discover, m
     if (error.code !== 'SPACEWRIGHT_GEOMETRY_PENDING' || !allowFocusRetry || before.space.visible) throw error;
     const snapshot = await discover();
     const next = resolve(snapshot);
-    const visible = snapshot.spaces.filter(s => s.display === next.space.display && s.visible);
-    const focused = snapshot.spaces.filter(s => s.focused);
-    if (next.space.visible || visible.length !== 1 || focused.length !== 1 || focused[0].ignoredDisplay) throw error;
-    const target = focusAnchor(snapshot, next.space);
-    const returnTo = [...new Map([...visible, ...focused].map(s => [s.uuid, focusAnchor(snapshot, s)])).values()];
-    for (const anchor of returnTo) resolveFocusAnchor(snapshot, anchor);
+    const context = !next.space.visible && resizeFocusContext(snapshot, next.space);
+    if (!context) throw error;
+    const { target, returnTo } = context;
     await retry();
     const fresh = await discover();
     resolve(fresh);
@@ -156,48 +168,65 @@ export async function executePinnedWorkspace(plan,workspaceId,{discover,mutate,r
   const selected=plan.selectedWindows.filter(w=>w.workspaceId===workspace.workspaceId);
   const keepResizeFocus = plan.scope === 'workspace'
     && plan.actions.some(action => action.type === 'focus_workspace' && action.workspaceId === workspace.workspaceId);
-  for(const expected of selected) {
-    const actions=plan.actions.filter(a=>a.windowId===expected.id && a.workspaceId===workspace.workspaceId);
-    if(creating && !actions.some(a=>a.type==='move_window'))actions.unshift({type:'move_window'});
-    for(const action of actions) {
-      const snapshot = initialSnapshot || complete(await discover());
-      initialSnapshot = null;
-      const current = snapshot.windows.find(w => w.id === expected.id);
-      if(!sameWindowIdentity(expected,current) || !selectorResult(current,{windowId:expected.id,appNames:[expected.app],selector:expected.selector}).matches)throw new Error('planned window identity/precondition changed; replan required');
-      const space=spaceFor(snapshot,uuid,[workspace.label,workspace.targetSpace?.label || '']);
-      const display=displayFor(snapshot,workspace.targetDisplay);
-      const intent={type:action.type,windowId:expected.id,identity:expected,spaceUuid:uuid,targetDisplayUuid:display.uuid,recoveryCandidate:current,recoverySpaceUuid:snapshot.spaces.find(s=>s.index===current.space)?.uuid,reversible:true};
-      if(action.type==='move_window') {
-        await mutate(['-m','window',String(expected.id),'--space',String(space.index)],intent,s=>sameWindowIdentity(expected,s.windows.find(w=>w.id===expected.id)) && s.windows.find(w=>w.id===expected.id)?.space===s.spaces.find(x=>x.uuid===uuid)?.index);
-      } else if(action.type==='resize_window') {
-        const commands=action.grid?[['--grid',action.grid]]:Object.entries(action.geometry || {}).map(([key,value])=>key==='grid'?['--grid',value]:[key==='move_abs'?'--move':'--resize',`abs:${value.replace(/^abs:/,'')}`]);
-        let beforeCommand = snapshot;
-        for(const [op,value] of commands) {
-          const resolve = snapshot => {
-            const space = spaceFor(complete(snapshot), uuid, [workspace.label]);
-            const display = displayFor(snapshot, workspace.targetDisplay);
-            const window = snapshot.windows.find(w => w.id === expected.id);
-            if (!sameWindowIdentity(expected, window) || window.space !== space.index || space.display !== display.index) {
-              throw new Error('planned resize window or Space changed; replan required');
+  let preparedFocus;
+  try {
+    for(const expected of selected) {
+      const actions=plan.actions.filter(a=>a.windowId===expected.id && a.workspaceId===workspace.workspaceId);
+      if(creating && !actions.some(a=>a.type==='move_window'))actions.unshift({type:'move_window'});
+      for(const action of actions) {
+        const snapshot = initialSnapshot || complete(await discover());
+        initialSnapshot = null;
+        const current = snapshot.windows.find(w => w.id === expected.id);
+        if(!sameWindowIdentity(expected,current) || !selectorResult(current,{windowId:expected.id,appNames:[expected.app],selector:expected.selector}).matches)throw new Error('planned window identity/precondition changed; replan required');
+        const space=spaceFor(snapshot,uuid,[workspace.label,workspace.targetSpace?.label || '']);
+        const display=displayFor(snapshot,workspace.targetDisplay);
+        const intent={type:action.type,windowId:expected.id,identity:expected,spaceUuid:uuid,targetDisplayUuid:display.uuid,recoveryCandidate:current,recoverySpaceUuid:snapshot.spaces.find(s=>s.index===current.space)?.uuid,reversible:true};
+        if(action.type==='move_window') {
+          await mutate(['-m','window',String(expected.id),'--space',String(space.index)],intent,s=>sameWindowIdentity(expected,s.windows.find(w=>w.id===expected.id)) && s.windows.find(w=>w.id===expected.id)?.space===s.spaces.find(x=>x.uuid===uuid)?.index);
+        } else if(action.type==='resize_window') {
+          const commands=action.grid?[['--grid',action.grid]]:Object.entries(action.geometry || {}).map(([key,value])=>key==='grid'?['--grid',value]:[key==='move_abs'?'--move':'--resize',`abs:${value.replace(/^abs:/,'')}`]);
+          let beforeCommand = snapshot;
+          for(const [op,value] of commands) {
+            const resolve = snapshot => {
+              const space = spaceFor(complete(snapshot), uuid, [workspace.label]);
+              const display = displayFor(snapshot, workspace.targetDisplay);
+              const window = snapshot.windows.find(w => w.id === expected.id);
+              if (!sameWindowIdentity(expected, window) || window.space !== space.index || space.display !== display.index) {
+                throw new Error('planned resize window or Space changed; replan required');
+              }
+              return { space, display, window };
+            };
+            const apply = ({window}) => mutate(['-m','window',String(expected.id),op,value],{
+              ...intent, recoveryCandidate:window, recoverySpaceUuid:uuid, geometry:action.grid || action.geometry
+            },s=>{
+              const { window: live, display } = resolve(s);
+              const result=geometryMatches(live,display,op==='--grid'?{grid:value}:op==='--move'?{move_abs:value}:{resize_abs:value});
+              if(!result.matches)throw Object.assign(new Error(`window geometry postcondition failed for ${expected.app} (${expected.id}): expected ${JSON.stringify(result.expected)}, actual ${JSON.stringify(live.frame)}; check the application's minimum window size and configured layout region`),{code:'SPACEWRIGHT_GEOMETRY_PENDING'});
+              return true;
+            });
+            let start = beforeCommand || await discover();
+            let before = resolve(start);
+            if (action.focusBeforeResize && !before.space.visible && !preparedFocus) {
+              start = await discover();
+              before = resolve(start);
+              if (!before.space.visible) {
+                preparedFocus = resizeFocusContext(start, before.space);
+                if (!preparedFocus) throw new Error('could not confirm focus for planned workspace resize');
+                await focusForResize(start, preparedFocus.target, 'resize_focus', mutate);
+                before = resolve(await discover());
+              }
             }
-            return { space, display, window };
-          };
-          const apply = ({window}) => mutate(['-m','window',String(expected.id),op,value],{
-            ...intent, recoveryCandidate:window, recoverySpaceUuid:uuid, geometry:action.grid || action.geometry
-          },s=>{
-            const { window: live, display } = resolve(s);
-            const result=geometryMatches(live,display,op==='--grid'?{grid:value}:op==='--move'?{move_abs:value}:{resize_abs:value});
-            if(!result.matches)throw Object.assign(new Error(`window geometry postcondition failed for ${expected.app} (${expected.id}): expected ${JSON.stringify(result.expected)}, actual ${JSON.stringify(live.frame)}; check the application's minimum window size and configured layout region`),{code:'SPACEWRIGHT_GEOMETRY_PENDING'});
-            return true;
-          });
-          await resizeWithFocusRetry({
-            before:resolve(beforeCommand || await discover()), resolve, apply, query, discover, mutate,
-            retry:retryResize, keepFocus:keepResizeFocus
-          }, action.focusRetry === 'hidden_space_once' && Boolean(retryResize));
-          beforeCommand = null;
+            await resizeWithFocusRetry({
+              before, resolve, apply, query, discover, mutate,
+              retry:retryResize, keepFocus:keepResizeFocus
+            }, action.focusRetry === 'hidden_space_once' && Boolean(retryResize));
+            beforeCommand = null;
+          }
         }
       }
     }
+  } finally {
+    if (preparedFocus) await restoreResizeFocus(query, preparedFocus.target, preparedFocus.returnTo, mutate);
   }
   return createdSpaces;
 }

@@ -54,7 +54,7 @@ function modeCommand(mode) {
 }
 
 function workspaceCommand(workspace, mode, expected = '') {
-  return `source "$SPACEWRIGHT_TRANSITION_PACKAGE_ROOT/conf.d/spacewright.fish"; or exit 1; workspace_run_step "Arrange ${workspace} (${mode})" "$SPACEWRIGHT_TRANSITION_PACKAGE_ROOT/bin/spacewright" apply ${workspace} ${mode} --verified-marker --json ${expected}`;
+  return `source "$SPACEWRIGHT_TRANSITION_PACKAGE_ROOT/conf.d/spacewright.fish"; or exit 1; "$SPACEWRIGHT_TRANSITION_PACKAGE_ROOT/bin/spacewright" apply ${workspace} ${mode} --verified-marker --json ${expected}`;
 }
 
 async function focusedSpaceLabel() {

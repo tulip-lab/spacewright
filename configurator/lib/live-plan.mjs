@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { currentDisplayBindings } from './config-v3.mjs';
 import { readSpaceLabelHints } from './space-label-history.mjs';
 import { buildDesiredState, buildExecutionPlan, compareState } from './state-engine.mjs';
 
@@ -7,7 +8,8 @@ const execFileAsync = promisify(execFile);
 
 export async function planDesktop({ config, runtime, target, snapshot, machine, stateRoot, signal,
   contextSnapshot, sandboxWindowIds, displayProfile, displayPrepared, attemptedOptionalWindows }) {
-  const options = { contextSnapshot, sandboxWindowIds };
+  const options = { contextSnapshot, sandboxWindowIds, displayBindings: currentDisplayBindings(snapshot, machine),
+    displayKinds: machine.displayKinds };
   let desired = buildDesiredState(config, runtime, target, snapshot, options);
   const spaceLabelHints = await readSpaceLabelHints(stateRoot, desired, snapshot);
   if (Object.keys(spaceLabelHints).length) {

@@ -788,3 +788,34 @@ test('an inactive later workspace cannot steal AX recovery from the active share
   const preparations=preparationsFor(snapshot,{workspaces:[active,dormant]});
   assert.ok(preparations.some(p=>p.workspaceId==='coding' && p.windows.some(w=>w.id===11)));
 });
+
+test('large auto resizes focus a hidden Space once for all its windows', async () => {
+  const target = { kind: 'mode', id: 'solo', mode: 'solo' };
+  const config = starterConfig();
+  const value = raw();
+  for (const space of value.spaces) space['is-visible'] = space['has-focus'] = space.index === 1;
+  value.spaces[1].label = 'sandbox_solo';
+  value.windows.push(...[21, 22, 23].map(id => ({
+    ...value.windows[0], id, app: `Utility ${id}`, space: 2
+  })));
+  const { plan } = make(value, config, target);
+  assert.equal(plan.actions.filter(action => action.focusBeforeResize).length, 3);
+  const changes = [];
+  await executePinnedWorkspace(plan, '__sandbox', {
+    discover: async () => normalizeSnapshot(value, machine),
+    retryResize: () => assert.fail('anticipated focus must not use the retry budget'),
+    mutate: async (args, intent, verify) => {
+      changes.push(intent.type);
+      if (args[1] === 'space') {
+        for (const space of value.spaces) {
+          space['has-focus'] = space['is-visible'] = space.index === Number(args[3]);
+        }
+      } else {
+        assert.equal(value.spaces[1]['is-visible'], true);
+        value.windows.find(window => window.id === Number(args[2])).frame = gridFrame(value.displays[0], args[4]);
+      }
+      assert.equal(verify(normalizeSnapshot(value, machine)), true);
+    }
+  });
+  assert.deepEqual(changes, ['resize_focus', 'resize_window', 'resize_window', 'resize_window', 'resize_focus_restore']);
+});

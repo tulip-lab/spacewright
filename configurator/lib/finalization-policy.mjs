@@ -59,7 +59,7 @@ export function cleanupCandidates(snapshot, desired,activeIds=new Set(desired.wo
   }
   return drifts;
 }
-export function sandboxWorkspace(snapshot, desired, runtime, selectedIds, eligibleIds) {
+export function sandboxWorkspace(snapshot, desired, runtime, selectedIds, { sandboxWindowIds: eligibleIds, displayKinds } = {}) {
   const claimed=(window)=>Object.values(runtime.workspaces || {}).some(w=>w.label===snapshot.spaces.find(s=>s.index===window.space && !s.ignoredDisplay)?.label && (w.windows || []).some(r=>runtime.apps?.[r.app_key]?.names?.includes(window.app)));
   const smartGitApps = new Set(desired.workspaces.flatMap(workspace => workspace.windows)
     .filter(role => role.appKey === 'smartgit' && role.selector?.non_empty_title).flatMap(role => role.appNames));
@@ -68,11 +68,27 @@ export function sandboxWorkspace(snapshot, desired, runtime, selectedIds, eligib
   // Keep the companion in discovery and occupancy without assigning a second destination.
   const followsSmartGitOwner = w => !w.title && w.role === 'AXWindow' && w.subrole === 'AXStandardWindow'
     && smartGitOwners.some(owner => owner.pid === w.pid && owner.app === w.app && owner.space === w.space);
-  const windows=snapshot.windows.filter(w=>(!eligibleIds || eligibleIds.has(w.id)) && !selectedIds.has(w.id) && !claimed(w) && !followsSmartGitOwner(w)
+  const titledDiaApps = new Set(desired.workspaces.flatMap(workspace => workspace.windows)
+    .filter(role => role.appKey === 'dia' && role.selector?.non_empty_title).flatMap(role => role.appNames));
+  const intentionallyUntitled = w => titledDiaApps.has(w.app) && !w.title.trim()
+    && w.role === 'AXWindow' && w.subrole === 'AXStandardWindow';
+  const windows=snapshot.windows.filter(w=>(!eligibleIds || eligibleIds.has(w.id)) && !selectedIds.has(w.id) && !claimed(w)
+    && !followsSmartGitOwner(w) && !intentionallyUntitled(w)
     && w.movable && w.resizable && !w.sticky && !w.minimized && !w.nativeFullscreen).sort((a,b)=>a.id-b.id);
   if (!windows.length) return null;
-  const displayRole=desired.target.mode==='solo'?'primary':desired.workspaces.find(w=>w.displayRole!=='primary')?.displayRole || desired.workspaces[0]?.displayRole;
-  const display=snapshot.displays.find(d=>d.role===displayRole);
+  const displayForRole = role => snapshot.displays.find(display => display.role === role && !display.ignored);
+  const lanes = [...new Set(desired.workspaces.map(workspace => workspace.displayRole))];
+  const externalLane = lanes.find(role => {
+    const display = displayForRole(role);
+    return display && !display.builtIn && displayKinds?.[display.uuid] !== 'sidecar';
+  });
+  const hasSidecar = lanes.some(role => displayKinds?.[displayForRole(role)?.uuid] === 'sidecar');
+  // A Sidecar lane has explicitly assigned workspaces. Collect extra windows
+  // on the external display without assuming their minimum or fixed sizes.
+  const collectOnly = Boolean(hasSidecar && externalLane);
+  const displayRole = collectOnly ? externalLane : desired.target.mode === 'solo' ? 'primary'
+    : lanes.find(role => role !== 'primary') || lanes[0];
+  const display = displayForRole(displayRole);
   // Two side-by-side windows on a portrait display can fall below app minimum
   // widths. Stack them in the two physical panels, retaining the Tall split.
   const columns=windows.length===2 && display?.frame.h>display?.frame.w ? 1 : Math.ceil(Math.sqrt(windows.length));
@@ -80,7 +96,7 @@ export function sandboxWorkspace(snapshot, desired, runtime, selectedIds, eligib
   const layout=windows.map((w,i)=>({role:`window_${w.id}`,grid:`${rows}:${columns}:${i%columns}:${Math.floor(i/columns)}:1:1`}));
   return {workspaceId:'__sandbox',runtimeId:'__sandbox',runner:'generic_layout',mode:desired.target.mode,name:'Sandbox',label:`sandbox_${desired.target.mode}`,displayRole,activation:{type:'always'},
     windows:windows.map(w=>({role:`window_${w.id}`,appKey:`sandbox_${w.id}`,appNames:[w.app],bundleIds:w.bundleId?[w.bundleId]:[],required:true,ownership:'independent',cardinality:'one',windowId:w.id,selector:{movable:true}})),
-    layout:desired.target.mode==='tall' ? remapTallLayout(layout,runtime.settings?.tallTopPercent ?? 50) : layout};
+    layout: collectOnly ? [] : desired.target.mode === 'tall' ? remapTallLayout(layout, runtime.settings?.tallTopPercent ?? 50) : layout};
 }
 
 export function windowOccupiesSpace(window, knownGhostApps = []) {

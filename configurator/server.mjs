@@ -12,7 +12,7 @@ import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import YAML from 'yaml';
 import { compileSkhd, compileV2, migrateV1, starterConfig, validateV2 } from './lib/config-v2.mjs';
-import { compileV3, confirmDisplaySetup, currentDisplayBindings, describeDisplays, matchingSetups, migrateV2ToV3, resolveV3, resolveSetupDisplayBindings, rememberTopologyBindings, selectHardwareProfile, setupBindingStatus, starterV3, topologyKey, validateV3 } from './lib/config-v3.mjs';
+import { compileV3, confirmDisplaySetup, confirmedSetupFor, currentDisplayBindings, describeDisplays, matchingSetups, migrateV2ToV3, resolveV3, resolveSetupDisplayBindings, rememberTopologyBindings, selectHardwareProfile, setupBindingStatus, starterV3, topologyKey, validateV3 } from './lib/config-v3.mjs';
 import { detectMacHardware } from './lib/hardware-detection.mjs';
 import { buildDesiredState, captureWorkspace, compareState, rebindSnapshotDisplays } from './lib/state-engine.mjs';
 import { planDesktop } from './lib/live-plan.mjs';
@@ -165,7 +165,7 @@ async function v3SetupState(config, machineOverride = null) {
   const [machine, hardware, snapshot] = await Promise.all([machineOverride || readMachine(), detectHardware(), discoverDisplays()]);
   const hardwareSelection = selectHardwareProfile(config, machine, hardware);
   const key = topologyKey(describeDisplays(snapshot, machine));
-  const confirmedSetup = machine.topologySelections?.[key] || null;
+  const confirmedSetup = confirmedSetupFor(snapshot, machine);
   const displayBindings = resolveSetupDisplayBindings(config, hardwareSelection.id, confirmedSetup, snapshot, machine);
   const displays = describeDisplays(snapshot, machine, { includeIgnored: true, displayBindings });
   const setupCandidates = hardwareSelection.id ? matchingSetups(config, hardwareSelection.id, snapshot, machine) : [];

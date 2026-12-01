@@ -141,7 +141,8 @@ function printPlan(plan, comparison) {
       || action.mode
       || action.profile
       || (action.spaceIndex ? `space=${action.spaceIndex} display=${action.display}${action.label ? ` label=${action.label}` : ''}` : '');
-    const retry = action.focusRetry === 'hidden_space_once' ? ' (may focus a hidden Space once to retry)' : '';
+    const retry = action.focusBeforeResize ? ' (focuses the hidden Space before resize)'
+      : action.focusRetry === 'hidden_space_once' ? ' (may focus a hidden Space once to retry)' : '';
     console.log(`${String(index + 1).padStart(2, '0')}      ${action.type} ${subject} ${action.role || ''}`.trimEnd() + retry);
   }
   for (const step of plan.executionSteps || []) console.log(`RUN     spacewright ${step.command.join(' ')}`);
@@ -420,7 +421,7 @@ async function applyPlan(target) {
       configDigest: flags['expected-config-digest'],
       snapshotId: flags['expected-snapshot-id']
     };
-    const refreshWindows = target.kind === 'mode' && Boolean(flags['expected-topology'])
+    const refreshWindows = ['mode', 'workspace'].includes(target.kind) && Boolean(flags['expected-topology'])
       && !expected.planId && !expected.configDigest && !expected.snapshotId && !flags['no-reconcile']
       && initial.plan.recovery.automaticAttempts > 0;
     if (refreshWindows) initial.contextSnapshot = initial.snapshot;

@@ -1,5 +1,43 @@
-import { selectRole, workspaceIsActive, finalWindowOwners } from './window-policy.mjs';
+import { selectRole, workspaceIsActive, finalWindowOwners, isTransientTooltip } from './window-policy.mjs';
 import { sameWindowIdentity } from './recovery.mjs';
+import { gridFrame } from './grid-geometry.mjs';
+
+function framesMatch(a, b, tolerance = 2) {
+  return Boolean(a && b && ['x', 'y', 'w', 'h'].every(key => Math.abs(a[key] - b[key]) <= tolerance));
+}
+
+export function nativeOutlookLayout(snapshot, workspace, role, space, display) {
+  if (workspace.runner !== 'primary_helper' || role?.appKey !== 'outlook' || role.required || role.role !== 'helper'
+    || !space || space.label !== workspace.label || space.ignoredDisplay || space.layout !== 'float'
+    || !display || display.ignored || space.display !== display.index) return null;
+  const candidates = snapshot.windows.filter(window => window.app === 'Microsoft Outlook' && role.appNames.includes(window.app)
+    && !isTransientTooltip(window) && !window.minimized && !window.hidden && !window.sticky && !window.nativeFullscreen && window.frameVerified
+    && window.frame.w > 0 && window.frame.h > 0
+    && (role.windowId == null || role.windowId === window.id));
+  const onTarget = candidates.filter(window => window.space === space.index && window.display === display.index);
+  const axless = onTarget.filter(window => window.hasAxReference === false);
+  if (!axless.length) return null;
+  const [window] = axless;
+  const grid = workspace.layout.find(region => region.role === role.role)?.grid;
+  const expectedFrame = gridFrame(display, grid);
+  const canAdjust = onTarget.length === 1 && Boolean(window.processFingerprint)
+    && expectedFrame?.w > 0 && expectedFrame?.h > 0;
+  return { window, grid, expectedFrame, candidateWindowIds: candidates.map(candidate => candidate.id), canAdjust, matches: canAdjust && framesMatch(expectedFrame, window.frame) };
+}
+
+function nativeOutlookWindow(preparation, snapshot) {
+  const space = snapshot.spaces.find(candidate => candidate.uuid === preparation.spaceUuid);
+  const display = snapshot.displays.find(candidate => candidate.uuid === preparation.displayUuid);
+  const window = snapshot.windows.find(candidate => candidate.id === preparation.window.id);
+  if (!space || space.label !== preparation.spaceLabel || space.layout !== 'float' || space.ignoredDisplay || !display
+    || display.ignored || space.display !== display.index || !sameWindowIdentity(preparation.window, window)
+    || window.app !== 'Microsoft Outlook' || window.space !== space.index || window.display !== display.index
+    || window.minimized || window.hidden || window.sticky || window.nativeFullscreen || !window.frameVerified
+    || !framesMatch(preparation.expectedFrame, gridFrame(display, preparation.grid), 0)) {
+    throw new Error('native Outlook window, Space or display changed; replan required');
+  }
+  return window;
+}
 const complexRunners=new Set(['office_document','gtd_support','primary_helper','gtd_review','gtd_meeting','gtd_ai','fixed_adapter']);
 const identity=w=>({id:w.id,app:w.app,pid:w.pid,bundleId:w.bundleId,processFingerprint:w.processFingerprint});
 export const AX_UNAVAILABLE_EXIT = 76;
@@ -57,7 +95,7 @@ function optionalSpaceObservation(snapshot, workspace, role, window) {
     sideEffects:['focus_space','restore_focus'],phaseLimitMs:3000,budget:'confirmation',requiresReplan:true};
 }
 
-export function preparationsFor(snapshot,desired,{attemptedOptionalWindows=new Set(),runningApps=new Set()}={}) {
+export function preparationsFor(snapshot,desired,{attemptedOptionalWindows=new Set(),runningApps=new Set(),displayBindings={},displayWillChange=false}={}) {
   // Active workspaces decide ownership exactly as layout selection does. An
   // inactive primary can still need observation before it becomes selectable;
   // use the full set only for apps with no current active owner.
@@ -69,10 +107,25 @@ export function preparationsFor(snapshot,desired,{attemptedOptionalWindows=new S
   const preparations=[...observations],seen=new Set();
   for(const workspace of desired.workspaces)for(const role of workspace.windows) {
     if(role.ownership!=='independent' && owners.get(role.appKey)!==workspace.workspaceId)continue;
-    // Outlook can remain in yabai's census without an AX window. Reopen it,
-    // then visit its Space once if necessary; never take over a mixed Space.
-    if(workspace.runner==='primary_helper' && role.role==='helper' && role.appKey==='outlook' && !role.required
-      && !selectRole(snapshot.windows,role).eligible.length) {
+    // An AX-less Outlook window in the destination can be resized in place.
+    // Avoid a focus round-trip and let Outlook verify the exact main window.
+    if (workspace.runner==='primary_helper' && role.role==='helper' && role.appKey==='outlook' && !role.required) {
+      const targetSpace = snapshot.spaces.filter(space => space.label === workspace.label);
+      const display = snapshot.displays.find(item => item.uuid === displayBindings[workspace.displayRole]);
+      const native = !displayWillChange && targetSpace.length === 1
+        ? nativeOutlookLayout(snapshot, workspace, role, targetSpace[0], display) : null;
+      if (native) {
+        if (!native.matches && native.canAdjust
+          && !attemptedOptionalWindows.has(`${workspace.workspaceId}:${role.role}:outlook_native_bounds`)) {
+          preparations.push({ type: 'outlook_native_bounds', workspaceId: workspace.workspaceId, role: role.role,
+            commandPolicy: 'outlook_main_window_bounds', window: identity(native.window), grid: native.grid,
+            expectedFrame: native.expectedFrame, spaceUuid: targetSpace[0].uuid, spaceLabel: targetSpace[0].label,
+            displayUuid: display.uuid, bestEffort: true, sideEffects: ['resize_outlook_main_window'],
+            phaseLimitMs: 3000, budget: 'confirmation', requiresReplan: true });
+        }
+        continue;
+      }
+      if (selectRole(snapshot.windows, role).eligible.length) continue;
       const candidates=snapshot.windows.filter(w=>role.appNames.includes(w.app) && !w.hasAxReference
         && !w.minimized && !w.sticky && w.frameVerified && w.frame.w>0 && w.frame.h>0);
       if(candidates.length===1 || !candidates.length && workspaceIsActive(snapshot,workspace) && runningApps.has('Microsoft Outlook')
@@ -84,7 +137,10 @@ export function preparationsFor(snapshot,desired,{attemptedOptionalWindows=new S
             sideEffects:['activate_app','possible_window_creation_or_replacement'],phaseLimitMs:3000,budget:'appRecovery',requiresReplan:true});
         } else if(window.id!=null && !attemptedOptionalWindows.has(`${workspace.workspaceId}:${role.role}:observe_space`)) {
           const observation = optionalSpaceObservation(snapshot, workspace, role, window);
-          if (observation) preparations.push(observation);
+          if (observation) {
+            preparations.push(observation);
+            continue;
+          }
         }
       }
     }
@@ -125,6 +181,23 @@ export function preparationsFor(snapshot,desired,{attemptedOptionalWindows=new S
 }
 export function preparationCommand(preparation,before) {
   if(before.completeness!=='complete')throw new Error('adapter discovery incomplete');
+  if (preparation.type === 'outlook_native_bounds') {
+    const window = nativeOutlookWindow(preparation, before);
+    if (window.hasAxReference !== false) throw new Error('native Outlook window is now controllable; replan required');
+    const { x, y, w, h } = preparation.expectedFrame;
+    const bounds = [x, y, x + w, y + h].map(Math.round);
+    return ['osascript', [
+      '-e', 'on run argv',
+      '-e', 'if application id "com.microsoft.Outlook" is not running then error "Outlook stopped"',
+      '-e', 'tell application id "com.microsoft.Outlook"',
+      '-e', 'if not (exists main window 1) then error "Outlook main window is missing"',
+      '-e', 'set targetWindow to main window 1',
+      '-e', 'if id of targetWindow is not ((item 1 of argv) as integer) then error "Outlook main window changed"',
+      '-e', 'if not (visible of targetWindow) or miniaturized of targetWindow then error "Outlook main window is unavailable"',
+      '-e', 'set bounds of targetWindow to {(item 2 of argv) as integer, (item 3 of argv) as integer, (item 4 of argv) as integer, (item 5 of argv) as integer}',
+      '-e', 'end tell', '-e', 'end run', String(window.id), ...bounds.map(String)
+    ]];
+  }
   if(preparation.type==='observe_space') {
     const space=before.spaces.find(s=>s.uuid===preparation.spaceUuid);
     if(!space || before.displays.find(d=>d.index===space.display)?.uuid!==preparation.displayUuid)throw new Error('observation Space changed; replan required');
@@ -161,6 +234,13 @@ export async function verifyPreparation(preparation,{discover,poll,check=()=>{},
     const after=await discover();
     if(after.completeness!=='complete') {lastIncomplete=after;continue;}
     sawComplete=true;
+    if (preparation.type === 'outlook_native_bounds') {
+      const window = nativeOutlookWindow(preparation, after);
+      if (framesMatch(preparation.expectedFrame, window.frame)) {
+        return { before: preparation.window, after: [identity(window)], outcome: 'native_bounds_verified', requiresReplan: true };
+      }
+      continue;
+    }
     if(preparation.type==='observe_space') {
       const space=after.spaces.find(s=>s.uuid===preparation.spaceUuid);
       if(!space || after.displays.find(d=>d.index===space.display)?.uuid!==preparation.displayUuid)throw new Error('observation Space changed; replan required');

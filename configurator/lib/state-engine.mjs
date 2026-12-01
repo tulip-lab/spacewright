@@ -1,10 +1,11 @@
 import { createHash } from 'node:crypto';
 import { selectorResult, selectRole,executionCensus,isObservationOverlay,isTransientTooltip,workspaceIsActive,finalWindowOwners } from './window-policy.mjs';
 import { executionStepsFor } from './plan-backend.mjs';
-import { roleGrid } from './layout-policy.mjs';
+import { DEFAULT_BUDGETS } from './execution-coordinator.mjs';
+import { fitGroups, fittedFrame, frameFits, frameOverlap, overlapAllowed, roleGrid } from './layout-policy.mjs';
 import { compileLayout,remapTallLayout,configuredWindows as windowsForVariant } from './config-v2.mjs';
 import { cleanupCandidates, sandboxWorkspace, variantLabels,windowOccupiesSpace } from './finalization-policy.mjs';
-import { preparationsFor } from './adapter-preparation.mjs';
+import { nativeOutlookLayout, preparationsFor } from './adapter-preparation.mjs';
 import { gridFrame } from './grid-geometry.mjs';
 import { currentDisplayBindings } from './config-v3.mjs';
 
@@ -155,7 +156,11 @@ export function buildDesiredState(config, runtime, target = {}, snapshot = null,
     const configuredWindows = windowsForVariant(config,workspaceId,resolved.mode);
     const runner = variant.runtime?.runner || 'generic_layout';
     const layout = compileLayout(variant.layout);
-    const compiledLayout = resolved.mode === 'tall' ? remapTallLayout(layout,config.settings?.tallTopPercent ?? 50) : layout;
+    const displayRole = placement.get(workspaceId);
+    const displayUuid = options.displayBindings?.[displayRole];
+    const isSidecar = options.displayKinds?.[displayUuid] === 'sidecar';
+    const compiledLayout = resolved.mode === 'tall' && !isSidecar
+      ? remapTallLayout(layout, config.settings?.tallTopPercent ?? 50) : layout;
     return {
       runtimeId,
       runner,
@@ -165,7 +170,7 @@ export function buildDesiredState(config, runtime, target = {}, snapshot = null,
       mode: resolved.mode,
       label: variant.spaceLabel || `${workspace.spaceLabel}_${resolved.mode}`,
       spaceLayout:'float',
-      displayRole: placement.get(workspaceId),
+      displayRole,
       runtimeDisplayRole: variant.runtime?.displayRole || placement.get(workspaceId),
       activation: clone(variant.activation || (runner === 'office_document' ? { type: 'windowPresent', role: configuredWindows.find(w=>w.role==='primary')?.role || configuredWindows.find(w=>w.required)?.role || configuredWindows[0]?.role } : runner==='fixed_adapter'?{type:'anyWindowPresent'}:{ type: 'always' })),
       layout: compiledLayout,
@@ -220,8 +225,12 @@ export function buildDesiredState(config, runtime, target = {}, snapshot = null,
     // Otherwise an unlabeled target Space cannot be inferred here, so an
     // ambiguous app window can be assigned to both a workspace and Sandbox.
     const displayBindings = Object.fromEntries(snapshot.displays.filter(display=>display.role).map(display=>[display.role,display.uuid]));
-    const selectedIds = new Set(compareState(snapshot, desired, {displayBindings}, options).matches.flatMap(m=>m.selectedWindowIds || []));
-    const sandbox = sandboxWorkspace(snapshot, desired, runtime, selectedIds, options.sandboxWindowIds);
+    const assignments = compareState(snapshot, desired, {displayBindings}, options);
+    const reservedIds = new Set(assignments.matches.flatMap(match => [
+      ...(match.selectedWindowIds || []), ...(match.retainedWindowIds || []),
+      ...(match.nativeWindowId ? [match.nativeWindowId] : [])
+    ]));
+    const sandbox = sandboxWorkspace(snapshot, desired, runtime, reservedIds, options);
     if (sandbox) desired.workspaces.push(sandbox);
   }
   return { ...desired, desiredStateId: digest(desired).slice(0, 20) };
@@ -354,6 +363,12 @@ export function compareState(snapshot, desired, machine = {}, options = {}) {
     }
     if (targetSpace && expectedDisplay && targetSpace.display !== expectedDisplay.index) drifts.push(drift('space_on_wrong_display', 'change', workspace, { spaceUuid: targetSpace.uuid, actualDisplay: targetSpace.display, expectedDisplay: expectedDisplay.index }));
     if(targetSpace?.layout && targetSpace.layout!==(workspace.spaceLayout || 'float'))drifts.push(drift('space_layout_mismatch','change',workspace,{spaceUuid:targetSpace.uuid,layout:workspace.spaceLayout || 'float'}));
+    const fitEnabled = !desired.orchestration?.displayProfile || options.displayPrepared;
+    const assignedRoles = [];
+    const helper = workspace.windows.find(role => role.role === 'helper'
+      && (role.ownership === 'independent' || owners.get(role.appKey) === workspace.workspaceId));
+    const nativeOutlook = fitEnabled && labeledSpaces.length === 1
+      ? nativeOutlookLayout(snapshot, workspace, helper, targetSpace, expectedDisplay) : null;
     for (const desiredWindow of workspace.windows) {
       const candidates = matchingWindows(snapshot, desiredWindow);
       const ownership = desiredWindow.ownership || 'lastApplicable';
@@ -371,9 +386,10 @@ export function compareState(snapshot, desired, machine = {}, options = {}) {
         });
         continue;
       }
-      const { eligible: eligibleWindows, preferred: preferredWindows, selected, ambiguous } = selectRole(snapshot.windows, { ...desiredWindow, cardinality }, { used: [...usedWindowIds], targetSpace: targetSpace?.index });
-      const eligible = eligibleWindows.map((window) => ({ window }));
-      matches.push({
+      const nativeHelper = desiredWindow === helper && nativeOutlook;
+      const { eligible, selected, ambiguous } = selectRole(nativeHelper ? [] : snapshot.windows,
+        { ...desiredWindow, cardinality }, { used: usedWindowIds, targetSpace: targetSpace?.index });
+      const match = {
         workspaceId: workspace.workspaceId,
         role: desiredWindow.role,
         required: desiredWindow.required,
@@ -381,8 +397,24 @@ export function compareState(snapshot, desired, machine = {}, options = {}) {
         selectedWindowIds: selected.map((window) => window.id),
         candidates: candidates.filter(({ result }) => result.matches).map(({ window }) => window.id),
         rejected: candidates.filter(({ window, result }) => !result.matches && desiredWindow.appNames.includes(window.app)).map(({ window, result }) => ({ windowId: window.id, reasons: result.reasons }))
-      });
-      if (ambiguous) drifts.push(drift('window_match_ambiguous', desiredWindow.required ? 'blocker' : 'warning', workspace, { role: desiredWindow.role, candidateWindowIds: eligible.map(({ window }) => window.id) }));
+      };
+      matches.push(match);
+      if (ambiguous) {
+        match.retainedWindowIds = eligible.map(window => window.id);
+        drifts.push(drift('window_match_ambiguous', desiredWindow.required ? 'blocker' : 'warning', workspace, {
+          role: desiredWindow.role, candidateWindowIds: match.retainedWindowIds
+        }));
+        continue;
+      }
+      if (nativeHelper) {
+        match.nativeWindowId = nativeOutlook.window.id;
+        match.retainedWindowIds = nativeOutlook.candidateWindowIds;
+        if (!nativeOutlook.matches) drifts.push(drift('outlook_layout_held', 'warning', workspace, {
+          role: 'helper', windowId: nativeOutlook.window.id,
+          message: 'GTD Mail: kept the existing layout because Outlook is on this Space but its region is unverified'
+        }));
+        continue;
+      }
       if (!desiredWindow.required) {
         const unavailable = snapshot.windows.filter(window => desiredWindow.appNames.includes(window.app)
           && window.hasAxReference === false && window.frameVerified && !window.minimized && !window.sticky);
@@ -402,52 +434,85 @@ export function compareState(snapshot, desired, machine = {}, options = {}) {
         continue;
       }
       for (const window of selected) usedWindowIds.add(window.id);
-      for (const window of selected) {
-        if (targetSpace && window.space !== targetSpace.index) drifts.push(drift('window_on_wrong_space', 'change', workspace, { role: desiredWindow.role, windowId: window.id, actualSpace: window.space, expectedSpaceUuid: targetSpace.uuid }));
+      assignedRoles.push({ desiredWindow, selected, match });
+    }
+
+    const roleSelections = Object.fromEntries(assignedRoles.map(({ desiredWindow, selected }) => [
+      desiredWindow.role, selected.map(window => window.id)
+    ]));
+    if (nativeOutlook) roleSelections.helper = [nativeOutlook.window.id];
+    const grouped = fitEnabled && expectedDisplay ? fitGroups(workspace.layout, roleSelections, expectedDisplay) : new Map();
+    for (const { desiredWindow, selected, match } of assignedRoles) {
+      const retainWindow = id => {
+        match.retainedWindowIds = [...(match.retainedWindowIds || []), id];
+        match.selectedWindowIds = match.selectedWindowIds.filter(windowId => windowId !== id);
+        match.selectedWindowId = match.selectedWindowIds[0] ?? null;
+      };
+      if (workspace.runner === 'primary_helper' && desiredWindow.role === 'primary' && nativeOutlook && !nativeOutlook.matches) {
+        for (const window of selected) retainWindow(window.id);
+        continue;
       }
-      const roleSelections = Object.fromEntries(workspace.windows.map(r=>[r.role,
-        (r.ownership!=='independent' && owners.get(r.appKey)!==workspace.workspaceId) ? [] : selectRole(snapshot.windows,r,{targetSpace:targetSpace?.index}).selected.map(w=>w.id)]));
+      const groupChoice = grouped.get(desiredWindow.role);
+      if (groupChoice === 'unavailable') {
+        drifts.push(drift('window_group_does_not_fit', desiredWindow.required ? 'blocker' : 'warning', workspace, {
+          role: desiredWindow.role, message: `${workspace.label}: ${desiredWindow.role} was left in place because neither group layout fits`
+        }));
+        if (!desiredWindow.required) for (const window of selected) retainWindow(window.id);
+        continue;
+      }
       const layout = workspace.layout.find((item) => item.role === desiredWindow.role);
       for (const [index, window] of selected.entries()) {
         let grid = roleGrid({ ...workspace, mode: workspace.mode || desired.target.mode }, desiredWindow.role, selected, index, roleSelections);
         const hermesHook=desired.target.kind==='mode' && desired.postprocessors?.some(h=>h.name==='gtd_ai_expand_hermes_when_alone');
         if (hermesHook && desiredWindow.appKey==='hermes' && Object.values(roleSelections).flat().length===1
           && !snapshot.windows.some(w=>w.space===targetSpace?.index && w.id!==window.id && windowOccupiesSpace(w,desired.nonoccupyingGhostApps))) grid='1:1:0:0:1:1';
+        if (groupChoice === 'normal') grid = layout.grid;
+        if (groupChoice === 'fallback') {
+          grid = layout.fit.fallbackGrid;
+          drifts.push(drift('window_layout_fallback', 'warning', workspace, { role: desiredWindow.role, windowId: window.id, grid }));
+        }
         let expectedGeometry = {...layout, ...(grid ? {grid} : {})};
         if(workspace.adapter==='coding_control' && expectedGeometry.move_abs && expectedDisplay) {
           const [x,y]=expectedGeometry.move_abs.replace(/^abs:/,'').split(':').map(Number);
           expectedGeometry.move_abs=`${expectedDisplay.frame.x+x}:${expectedDisplay.frame.y+y}`;
         }
         const display = expectedDisplay || snapshot.displays.find((display) => display.index === window.display);
+        const fit = fitEnabled ? layout?.fit : null;
+        const geometryFor = region => {
+          const frame = fit?.aspectRatio && fittedFrame(gridFrame(display, region.grid), fit);
+          return frame ? { move_abs: `${frame.x}:${frame.y}`, resize_abs: `${frame.w}:${frame.h}` } : region;
+        };
+        if (fit?.aspectRatio) {
+          expectedGeometry = geometryFor(expectedGeometry);
+          grid = expectedGeometry.grid;
+        }
         let geometry = geometryMatches(window, display, expectedGeometry);
-        const fit = layout?.fit;
-        // Dry runs and post-verification select the same rectangle. A window's
-        // current size is never taken as proof of its minimum supported size.
-        const fits = ({ expected }) => expected?.w >= (fit.minWidth ?? 0) && expected?.h >= (fit.minHeight ?? 0);
-        if (fit && geometry.comparable && (!desired.orchestration?.displayProfile || options.displayPrepared) && !fits(geometry)) {
-          const fallback = fit.fallbackGrid && geometryMatches(window, display, { grid: fit.fallbackGrid });
-          if (fallback && fits(fallback)) {
-            grid = fit.fallbackGrid;
-            expectedGeometry = { grid };
+        if (fit && !groupChoice && geometry.comparable && !frameFits(geometry.expected, fit)) {
+          const fallbackGeometry = fit.fallbackGrid && geometryFor({ grid: fit.fallbackGrid });
+          const fallback = fallbackGeometry && geometryMatches(window, display, fallbackGeometry);
+          if (fallback && frameFits(fallback.expected, fit)) {
+            expectedGeometry = fallbackGeometry;
+            grid = fallbackGeometry.grid;
             geometry = fallback;
-            drifts.push(drift('window_layout_fallback', 'warning', workspace, { role: desiredWindow.role, windowId: window.id, grid }));
+            drifts.push(drift('window_layout_fallback', 'warning', workspace, { role: desiredWindow.role, windowId: window.id, grid: fit.fallbackGrid }));
           } else {
-            drifts.push(drift('window_region_too_small', 'blocker', workspace, { role: desiredWindow.role, windowId: window.id,
+            drifts.push(drift('window_region_too_small', desiredWindow.required ? 'blocker' : 'warning', workspace, { role: desiredWindow.role, windowId: window.id,
               minimum: { width: fit.minWidth, height: fit.minHeight }, expected: geometry.expected, fallback: fallback?.expected,
               message: `${workspace.label}: ${desiredWindow.role} does not fit the configured region or fallback` }));
+            if (!desiredWindow.required) retainWindow(window.id);
             continue;
           }
         }
+        if (targetSpace && window.space !== targetSpace.index) drifts.push(drift('window_on_wrong_space', 'change', workspace, { role: desiredWindow.role, windowId: window.id, actualSpace: window.space, expectedSpaceUuid: targetSpace.uuid }));
         if (layout && geometry.comparable && geometry.expected) plannedRegions.push({ role: desiredWindow.role, windowId: window.id, frame: geometry.expected });
         if (layout && !geometry.comparable) drifts.push(drift('window_geometry_uncomparable', 'blocker', workspace, {windowId:window.id,role:desiredWindow.role}));
-        if (!ambiguous && geometry?.comparable && (!geometry.matches || !targetSpace)) drifts.push(drift('window_geometry_mismatch', 'change', workspace, { role: desiredWindow.role, windowId: window.id, grid, expectedGeometry, geometry }));
+        if (geometry?.comparable && (!geometry.matches || !targetSpace)) drifts.push(drift('window_geometry_mismatch', 'change', workspace, { role: desiredWindow.role, windowId: window.id, grid, expectedGeometry, geometry }));
       }
     }
     for (let i = 0; i < plannedRegions.length; i++) for (let j = i + 1; j < plannedRegions.length; j++) {
       const a = plannedRegions[i], b = plannedRegions[j];
-      const width = Math.min(a.frame.x + a.frame.w, b.frame.x + b.frame.w) - Math.max(a.frame.x, b.frame.x);
-      const height = Math.min(a.frame.y + a.frame.h, b.frame.y + b.frame.h) - Math.max(a.frame.y, b.frame.y);
-      if (width > 2 && height > 2) drifts.push(drift('window_layout_overlap', 'warning', workspace, { roles: [a.role, b.role], windowIds: [a.windowId, b.windowId], overlap: { width, height } }));
+      const overlap = frameOverlap(a.frame, b.frame);
+      if (overlap && !overlapAllowed(workspace.layout, a.role, b.role)) drifts.push(drift('window_layout_overlap', 'warning', workspace, { roles: [a.role, b.role], windowIds: [a.windowId, b.windowId], overlap }));
     }
   }
   for(const workspace of activeWorkspaces.filter(w=>w.runner==='fixed_adapter')) {
@@ -524,7 +589,20 @@ export function buildExecutionPlan(snapshot, desired, comparison, options = {}) 
   for (const item of comparison.drifts.filter((entry) => entry.code === 'empty_space_cleanup_required')) actions.push({ type: 'remove_empty_space', spaceUuid: item.spaceUuid, displayUuid:item.displayUuid, spaceIndex: item.spaceIndex, display: item.display, label: item.label, scope:desired.target.kind==='workspace'?'workspace':'mode' });
   if (desired.target.kind !== 'workspace' && (actions.some((action) => ['ensure_space', 'recover_space_label', 'move_space'].includes(action.type)) || comparison.drifts.some((item) => item.code === 'space_order_mismatch'))) actions.push({ type: 'order_spaces', mode: desired.target.mode,
     spaces:desired.workspaces.filter(w=>!comparison.drifts.some(d=>d.workspaceId===w.workspaceId && d.code==='workspace_inactive')).map(w=>({workspaceId:w.workspaceId,label:w.label,spaceUuid:snapshot.spaces.find(s=>s.label===w.label)?.uuid || comparison.drifts.find(d=>d.workspaceId===w.workspaceId && d.code==='space_label_missing')?.spaceUuid || null,displayUuid:comparison.displayBindings?.[w.displayRole] || snapshot.displays.find(d=>d.role===w.displayRole)?.uuid || null})) });
-  const preparations=preparationsFor(snapshot,desired,{attemptedOptionalWindows:options.attemptedOptionalWindows,runningApps:options.runningApps});
+  if (desired.target.kind === 'mode') {
+    const hiddenWorkspaces = new Set(desired.workspaces
+      .filter(workspace => snapshot.spaces.some(space => space.label === workspace.label && !space.visible))
+      .map(workspace => workspace.workspaceId));
+    const hiddenResizes = actions.filter(action => action.type === 'resize_window' && hiddenWorkspaces.has(action.workspaceId));
+    const retryBudget = desired.executionBudgets?.commandRetry ?? DEFAULT_BUDGETS.commandRetry;
+    if (retryBudget > 0 && hiddenResizes.length > retryBudget) {
+      for (const action of hiddenResizes) action.focusBeforeResize = true;
+    }
+  }
+  const preparations=preparationsFor(snapshot,desired,{
+    attemptedOptionalWindows: options.attemptedOptionalWindows, runningApps: options.runningApps,
+    displayBindings: comparison.displayBindings, displayWillChange: Boolean(orchestration.displayProfile)
+  });
   for(const preparation of preparations)actions.unshift({...preparation,preparationType:preparation.type,type:'prepare_adapter'});
   const blockers = comparison.drifts.filter(item=>item.severity==='blocker' && !(item.code==='required_window_missing'
     && preparations.some(p=>p.workspaceId===item.workspaceId && p.role===item.role || p.roles?.some(r=>r.workspaceId===item.workspaceId && r.role===item.role))));
@@ -606,6 +684,8 @@ export function layoutIssues(comparison) {
     } else if (drift.code === 'window_layout_fallback') {
       issue = { workspaceId: drift.workspaceId, kind: 'fallback', role: drift.role,
         message: `${location}: ${drift.role} uses its fallback region` };
+    } else if (['window_group_does_not_fit', 'window_region_too_small', 'outlook_layout_held'].includes(drift.code)) {
+      issue = { workspaceId: drift.workspaceId, kind: 'skipped', role: drift.role, message: drift.message };
     } else if (['optional_windows_unavailable', 'outlook_window_unavailable', 'window_match_ambiguous'].includes(drift.code)) {
       issue = { workspaceId: drift.workspaceId, kind: 'skipped', role: drift.role,
         message: drift.code === 'outlook_window_unavailable' ? `${drift.message}; Outlook was skipped`

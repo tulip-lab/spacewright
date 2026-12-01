@@ -51,18 +51,14 @@ An optional window without an AX reference is reported as unavailable and is
 not arranged until a later run can select it. Most optional roles do not trigger
 Space observation or a yabai restart, so other available roles can still be
 arranged.
-For the Outlook helper in an active `primary_helper` mail workspace, apply first
-tries one bounded Outlook reopen when exactly one AX-less Outlook window is
-present, or when Outlook is already running without any window. The latter
-condition is checked with a bounded read-only process query; a stopped Outlook
-app is not launched just because its optional helper role is configured.
-If an AX-less Outlook window remains after the reopen, apply briefly visits its
-current Space and restores the original focus. Each attempt is followed by a
-fresh plan. If Outlook becomes selectable, both mail windows receive their
-configured layout. If optional Outlook is still unavailable, the plan records
-an `outlook_window_unavailable` warning and applies the remaining layout,
-including the configured primary-only mail geometry. Outlook stays on its
-original Space. Dry run previews the recovery steps and warning.
+For the Outlook helper in an active `primary_helper` mail workspace, an AX-less
+window already in the labeled mail Space reserves its mail region. Layout first
+tries Outlook's AppleScript bounds interface in place, avoiding a Space switch.
+The script confirms the exact main-window ID before resizing; an unrelated
+controllable Outlook window elsewhere cannot replace that candidate. If the
+bounds cannot be verified, the current mail arrangement is held while other
+workspaces continue. Outlook outside the destination can still get one bounded
+reopen followed by observation. A stopped optional app is never launched.
 Required windows retain the bounded observation and recovery path.
 Optional Notes and Reminders can receive one bounded visit to their configured
 Space before layout when exactly one matching window there lacks an AX reference.
@@ -111,10 +107,20 @@ execution and verification; 50/50 cannot satisfy a configured 49/51 split.
 Canvas regions can declare `fit.minWidth` and `fit.minHeight` in macOS points.
 If the requested region is too small, planning uses `fit.fallbackGrid` when it
 meets both minimums. The preview reports the fallback and any overlap it
-causes. If neither region fits, layout stops before arranging windows and names
-the affected role. A command that first changes display geometry evaluates the
-minimums after the display settles. Set minimums from observed application
-limits.
+causes. If neither region fits, optional windows stay where they are and
+required windows block layout. A command that first changes display geometry evaluates the
+minimums after the display settles. Use `fit.group` on related canvas regions
+to switch all selected members to their respective `fallbackGrid` when any
+member does not fit or the group's regions would overlap. If neither plan works,
+optional members stay in place and required members block the plan.
+`fit.aspectRatio` optionally centers a proportional window inside its grid
+region before checking minimums, such as a video window with a fixed shape.
+Set minimums from observed application limits.
+A region can explicitly allow layering with named canvas roles using
+`overlapWith`. Other intersecting role pairs still report overlap. A
+single-window selector can use `prefer_title` to narrow a tie before considering
+the target Space. Equal candidates stay in place, including during Sandbox
+collection.
 Adjoining Tall rows share transformed boundaries, including a middle row that
 crosses the midpoint. This permits a three-row canvas without gaps or overlap
 when the split percentage changes. Detached centered overlays keep their
@@ -188,6 +194,13 @@ Only workspaces with change drift are invoked. Single-workspace execution never
 collects Sandbox, globally orders or finalizes other workspaces. An aggregate-mode workspace batch or
 detected empty-Space/order drift ends with one closed mode finalization step;
 Sandbox objects and geometry are already pinned in the plan before execution.
+For an aggregate plan with more hidden resize operations than its retry budget,
+the plan can focus each affected Space once before resizing and restore focus
+after all that Space's resizes. Known batch focus uses confirmation rather than
+consuming per-window resize retries.
+With an external display and Sidecar, Sandbox collects extra windows on the
+external display and preserves their sizes. Sidecar hosts its assigned
+workspaces, and an unknown minimum window size cannot prevent their arrangement.
 The final step only consumes listed cleanup and ordering objects. Explicit focus
 orchestration is applied last. Closed postprocessors retain their anchors and
 fixed object lists. Public Fish wrappers dispatch the fixed backend. Output, the plan,

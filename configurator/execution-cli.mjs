@@ -92,7 +92,8 @@ try {
             run:async()=>{const result=await runBounded(exe,arguments_,{deadline:phaseDeadline,signal:abort.signal,onChild:lease.trackChild});commandExitCode=result.code;return result;},
             verify:async()=>{relation=await verifyPreparation(preparation,{discover:()=>discoverState(envelope.machine,{deadline:phaseDeadline,signal:abort.signal}),check,poll:()=>consumeBudget(stateRoot,'confirmation')});return relation;}});
         } catch(error) {
-          if(!preparation.bestEffort || commandExitCode==null || [124,130].includes(commandExitCode) || abort.signal.aborted || Date.now()>=deadline) throw error;
+          if (!preparation.bestEffort || commandExitCode == null || commandExitCode === 130 || abort.signal.aborted
+            || Date.now() >= deadline || commandExitCode === 124 && preparation.type !== 'outlook_native_bounds') throw error;
           relation={before:preparation.window,after:[],outcome:'optional_unavailable',requiresReplan:true};
         }
       } finally {
@@ -106,7 +107,13 @@ try {
           if(!space.focused)await mutate(['-m','space','--focus',String(space.index)],{type:'preparation_focus_restore',spaceUuid:space.uuid,reversible:false},confirmFocus(snapshot,space.uuid));
         }
       }
-      if(relation?.outcome==='optional_unavailable') process.stderr.write(`[WARN] ${preparation.window.app} is still unavailable to yabai after ${preparation.type==='observe_space'?'Space observation':'a bounded reopen'}; its window layout was skipped\n`);
+      if (relation?.outcome === 'optional_unavailable') {
+        const method = preparation.type === 'observe_space' ? 'Space observation' : 'a bounded reopen';
+        const detail = preparation.type === 'outlook_native_bounds'
+          ? 'native window adjustment did not verify; the existing layout was kept'
+          : `is still unavailable to yabai after ${method}; its window layout was skipped`;
+        process.stderr.write(`[WARN] ${preparation.window.app} ${detail}\n`);
+      }
       process.stdout.write(`${JSON.stringify(relation)}\n`);
     } else if(action==='pinned-postprocess') {
       const hook=envelope.plan.fixedPostprocessors.find(h=>h.name===executable);
