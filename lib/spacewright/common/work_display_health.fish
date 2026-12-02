@@ -1,4 +1,6 @@
 function work_display_health --description "Show read-only workspace display role health"
+    argparse geometry-only -- $argv
+    or return 2
     set -l expected_mode $argv[1]
 
     switch "$expected_mode"
@@ -88,7 +90,7 @@ function work_display_health --description "Show read-only workspace display rol
         set dock_orientation unknown
     end
 
-    if test -z "$dock_autohide"
+    if not contains -- "$dock_autohide" 0 1
         set dock_autohide unknown
     end
 
@@ -120,15 +122,14 @@ function work_display_health --description "Show read-only workspace display rol
                 else ($dock_autohide | tonumber)
                 end
             ),
-            warnings: [
+            display_warnings: [
+                if $display_count == "" or $display_count == "0" then "no displays observed" else empty end,
                 if ($display_count | tonumber) > 1 and $primary_uuid == "" then "workspace primary display UUID is not configured" else empty end,
                 if ($display_count | tonumber) > 1 and $primary_uuid != "" and $primary_display == "" then "configured workspace primary display UUID is not present" else empty end,
                 if $expected_mode == "solo" and ($secondary_count | tonumber) > 0 then "solo mode expected no secondary display" else empty end,
                 if ($display_count | tonumber) > 1 and ($expected_mode == "wide" or $expected_mode == "tall") and $target_display != "" and $target_left_ok != "true" then "target display is not left of the workspace primary display" else empty end,
                 if $expected_mode == "wide" and $target_orientation != "wide" then "wide mode expected a wide target display" else empty end,
-                if $expected_mode == "tall" and $target_orientation != "tall" then "tall mode expected a tall target display" else empty end,
-                if $dock_autohide != "1" then "Dock autohide is not enabled" else empty end,
-                if $dock_orientation != "left" then "Dock orientation is not left" else empty end
+                if $expected_mode == "tall" and $target_orientation != "tall" then "tall mode expected a tall target display" else empty end
             ],
             suggested_next_checks: [
                 if ($display_count | tonumber) > 1 and $primary_uuid == "" then "detect_and_set_workspace_primary_display_uuid or set_workspace_primary_display_uuid <uuid>" else empty end,
@@ -137,7 +138,10 @@ function work_display_health --description "Show read-only workspace display rol
                 if $expected_mode == "tall" and ($target_display == "" or $target_left_ok != "true" or $target_orientation != "tall") then "display_apply_tall_left" else empty end,
                 if $dock_autohide != "1" or $dock_orientation != "left" then "check macOS Dock settings, then killall Dock if needed" else empty end
             ]
-        }')
+        } | .warnings = (.display_warnings + [
+            if $dock_autohide != "1" then "Dock autohide is not enabled" else empty end,
+            if $dock_orientation != "left" then "Dock orientation is not left" else empty end
+        ])')
 
     if test $status -ne 0 -o -z "$health_json"
         echo "[WARN] work_display_health could not build display health report" >&2
@@ -147,7 +151,11 @@ function work_display_health --description "Show read-only workspace display rol
     echo $health_json | ws_jq '.'
 
     if test -n "$expected_mode"
-        set -l warning_count (echo $health_json | ws_jq -r '.warnings | length')
+        set -l warning_field warnings
+        if set -q _flag_geometry_only
+            set warning_field display_warnings
+        end
+        set -l warning_count (echo $health_json | ws_jq -r --arg field "$warning_field" '.[$field] | length')
         if test "$warning_count" -gt 0
             return 1
         end

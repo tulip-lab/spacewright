@@ -23,7 +23,7 @@ function display_verify_mode --description "Wait briefly and verify the current 
     end
 
     sleep $settle_seconds
-    work_display_health $expected_mode
+    work_display_health --geometry-only $expected_mode
 end
 
 function display_apply_profile_mode --description "Apply a display profile, reload workspace functions, and verify mode"

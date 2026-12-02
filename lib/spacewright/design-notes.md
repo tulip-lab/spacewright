@@ -128,7 +128,7 @@ Finalization captures the lowest-index unlabeled primary Space as Home by UUID f
 - fail fast if displayplacer fails
 - reload display/workspace functions
 - wait briefly through `display_verify_mode`
-- run `work_display_health <mode>`
+- run `work_display_health --geometry-only <mode>` so Dock preferences remain advisory
 
 `WORKSPACE_DISPLAY_SETTLE_SECONDS` controls the post-profile wait and defaults to `0.8`.
 
