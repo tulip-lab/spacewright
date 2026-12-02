@@ -698,7 +698,15 @@ test('recovery reports partial failure and records nonrecoverable effects',async
   const applied=JSON.parse((await f.cli(['apply','coding','solo','--json'])).stdout);
   const journal=JSON.parse(await readFile(applied.journal,'utf8'));journal.effects.push({type:'space_destroy',reversible:false});await writeFile(applied.journal,JSON.stringify(journal));
   await f.setData(d=>d.failId=11);
-  await assert.rejects(f.cli(['recover',applied.runId,'--json']),e=>{const r=JSON.parse(e.stdout);assert.equal(r.status,'partial');assert.deepEqual(r.restored,[10]);assert.equal(r.failed[0].windowId,11);assert.equal(r.nonrecoverable[0].type,'space_destroy');return true;});
+  await assert.rejects(f.cli(['recover',applied.runId,'--json']), error => {
+    const result = JSON.parse(error.stdout);
+    assert.equal(result.status, 'partial');
+    assert.deepEqual(result.restored, [10]);
+    assert.equal(result.failed[0].windowId, 11);
+    assert.ok(result.nonrecoverable.some(effect => effect.type === 'space_destroy'));
+    assert.ok(result.nonrecoverable.some(effect => effect.type === 'workspace_focus'));
+    return true;
+  });
  }finally{await f.close();}
 });
 
