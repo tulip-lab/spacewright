@@ -39,7 +39,7 @@ function nativeOutlookWindow(preparation, snapshot) {
   return window;
 }
 const complexRunners=new Set(['office_document','gtd_support','primary_helper','gtd_review','gtd_meeting','gtd_ai','fixed_adapter']);
-const optionalAxApps = new Set(['calendar', 'reminders', 'notes']);
+const optionalAxApps = new Set(['calendar', 'reminders', 'notes', 'cyberduck']);
 const identity=w=>({id:w.id,app:w.app,pid:w.pid,bundleId:w.bundleId,processFingerprint:w.processFingerprint});
 export const AX_UNAVAILABLE_EXIT = 76;
 export function axReferenceError(preparation) {
@@ -168,8 +168,9 @@ export function preparationsFor(snapshot,desired,{attemptedOptionalWindows=new S
         }
       }
     }
-    // Calendar, Notes and Reminders can regain AX access when their Space receives focus.
-    if (optionalAxApps.has(role.appKey) && !role.required
+    const cyberduckOnSidecar = role.appKey === 'cyberduck' && workspace.workspaceId === 'coding_control'
+      && workspace.displayRole === 'sidecar';
+    if (optionalAxApps.has(role.appKey) && (role.appKey !== 'cyberduck' || cyberduckOnSidecar) && !role.required
       && !attemptedOptionalWindows.has(`${workspace.workspaceId}:${role.role}:observe_space`)
       && !selectRole(snapshot.windows, role).eligible.length) {
       const spaces = snapshot.spaces.filter(s => s.label === workspace.label && !s.ignoredDisplay);
@@ -177,11 +178,11 @@ export function preparationsFor(snapshot,desired,{attemptedOptionalWindows=new S
         const candidates = snapshot.windows.filter(w => role.appNames.includes(w.app)
           && (role.windowId == null || role.windowId === w.id) && isUnavailableOptionalWindow(w));
         const inTarget = candidates.filter(w => w.space === spaces[0].index);
-        // After a display transition macOS can leave Calendar in a different
-        // managed Space on the same display. Observe only a unique window in
-        // that case. The normal planner owns any subsequent move.
-        const origin = candidates.length === 1 && role.appKey === 'calendar'
-          && snapshot.spaces.find(s => s.index === candidates[0].space && s.display === spaces[0].display
+        // A display transition can strand Calendar on the same display or
+        // Cyberduck on the old display. Observe only a unique window in a
+        // managed Space. The normal planner owns any subsequent move.
+        const origin = candidates.length === 1 && (role.appKey === 'calendar' || cyberduckOnSidecar)
+          && snapshot.spaces.find(s => s.index === candidates[0].space && (cyberduckOnSidecar || s.display === spaces[0].display)
             && !s.ignoredDisplay && desired.workspaces.some(item => item.label === s.label));
         const observed = inTarget.length ? inTarget : origin ? candidates : [];
         if (observed.length === 1) {

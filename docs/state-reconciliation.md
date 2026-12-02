@@ -61,6 +61,8 @@ Required windows retain the bounded observation and recovery path.
 Optional Calendar, Notes and Reminders can receive one bounded Space visit when a
 matching window lacks an AX reference. A unique Calendar window can also be
 observed in another managed Space on the same display after a topology change.
+Coding Control on Sidecar can also observe one verified Cyberduck window left
+in another managed Space, including on the primary display.
 An optional visit restores the previously visible Space on the observed display
 and then restores the original focus.
 In Auto, at least two distinct app processes with identifiable Calendar, Notes,
@@ -117,6 +119,10 @@ display frame plus the target Space's yabai padding and edge gaps, keyed by
 Space UUID. New Spaces use yabai's global defaults. The rounding tolerance is
 two points. `settings.tallTopPercent` is applied to the same grids in planning,
 execution and verification; 50/50 cannot satisfy a configured 49/51 split.
+A canvas region can set `expandWhenAbsent` with other role names and an
+alternate grid. The larger region is available when those roles have no
+assigned windows and no live window in the target Space occupies the extra
+area. The same rule applies to preview and verification.
 Canvas regions can declare `fit.minWidth` and `fit.minHeight` in macOS points.
 If the requested region is too small, planning uses `fit.fallbackGrid` when it
 meets both minimums. The preview reports the fallback and any overlap it
@@ -224,7 +230,11 @@ Sandbox set is limited to the windows from the original plan. Before destroying
 a listed Space, the executor checks fresh occupancy and verifies that another
 Space will remain on that display. The final step only consumes listed cleanup
 and ordering objects. Explicit focus
-orchestration is applied last. Closed postprocessors retain their anchors and
+orchestration is applied last. The executor resolves the planned Space UUID
+for final focus and checks that it is focused and visible. It also confirms
+Space removal by UUID. Both operations can poll within the existing
+confirmation budget while yabai settles. Each command is issued at most once
+per attempt. Closed postprocessors retain their anchors and
 fixed object lists. Public Fish wrappers dispatch the fixed backend. Output, the plan,
 before/after snapshots, exact per-command lifecycle, package version, source
 commit when available, configuration hash, resolved setup and verification are

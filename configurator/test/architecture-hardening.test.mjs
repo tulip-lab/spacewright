@@ -49,6 +49,10 @@ if(kind==='config') {
  if(replacement!=null){data.settings[key]=replacement;fs.writeFileSync(process.env.MOCK_DATA,JSON.stringify(data));}else console.log(value);
  process.exit(0);
 }
+function removeSpace(index) {
+ data.spaces=data.spaces.filter(s=>s.index!==index);
+ const indexes=new Map(data.spaces.map((s,i)=>[s.index,i+1]));data.windows.forEach(w=>w.space=indexes.get(w.space));data.spaces.forEach(s=>s.index=indexes.get(s.index));
+}
 if(kind==='query') {
  const key=args[2].slice(2); let result=data[key];
  if (key==='windows' && !args[3] && data.preflightBlip) {
@@ -60,6 +64,14 @@ if(kind==='query') {
   if(data.pendingFocus.polls-- === 0) {
    data.spaces.forEach(s=>s['has-focus']=s.index===data.pendingFocus.index);
    delete data.pendingFocus;
+  }
+  fs.writeFileSync(process.env.MOCK_DATA,JSON.stringify(data));
+ }
+ if(key==='spaces' && !args[3] && data.pendingRemoval) {
+  if(data.pendingRemoval.polls-- === 0) {
+   removeSpace(data.pendingRemoval.index);
+   result=data.spaces;
+   delete data.pendingRemoval;
   }
   fs.writeFileSync(process.env.MOCK_DATA,JSON.stringify(data));
  }
@@ -94,8 +106,8 @@ if(kind==='space' && args[2]==='--focus') {
  if(data.axObservation && !data.axRequiresService)for(const w of data.windows.filter(w=>w.space===index && (!data.axObservedApp || w.app===data.axObservedApp)))Object.assign(w,{'has-ax-reference':true,'can-move':!data.axNeedsRefresh,'can-resize':true,role:'AXWindow',subrole:'AXStandardWindow',title:'Observed'});
 }
 if(kind==='space' && command==='--destroy') {
- const removed=data.spaces.find(s=>s.index===Number(args[2]));data.spaces=data.spaces.filter(s=>s!==removed);
- const indexes=new Map(data.spaces.map((s,i)=>[s.index,i+1]));data.windows.forEach(w=>w.space=indexes.get(w.space));data.spaces.forEach(s=>s.index=indexes.get(s.index));
+ if(data.delayCleanupConfirmation)data.pendingRemoval={index:Number(args[2]),polls:1};
+ else removeSpace(Number(args[2]));
 }
 if(kind==='space' && command==='--move') {
  const old=new Map(data.spaces.map(s=>[s.uuid,s.index])),space=data.spaces.find(s=>s.index===Number(args[2]));data.spaces=data.spaces.filter(s=>s!==space);data.spaces.splice(Number(args[4])-1,0,space);
@@ -816,9 +828,17 @@ test('mode execution creates a recorded Sandbox UUID and converges without colle
 });
 test('workspace execution cleans only its empty opposite UUID and has no global finalization effects',async()=>{
  const f=await fixture();try{
-  await f.setData(d=>d.spaces.push({index:2,uuid:'OPPOSITE',display:1,label:'coding_wide',type:'float'},{index:3,uuid:'OTHER',display:1,label:'gtd_other',type:'float'},{index:4,uuid:'USER',display:1,label:'personal',type:'float'}));
+  await f.setData(d=>{
+    d.delayCleanupConfirmation = true;
+    d.delayFocusConfirmation = true;
+    d.spaces.push({index:2,uuid:'OPPOSITE',display:1,label:'coding_wide',type:'float'},{index:3,uuid:'OTHER',display:1,label:'gtd_other',type:'float'},{index:4,uuid:'USER',display:1,label:'personal',type:'float','has-focus':true});
+  });
   const applied=JSON.parse((await f.cli(['apply','coding','solo','--json'])).stdout);assert.equal(applied.status,'completed');
+  const journal = JSON.parse(await readFile(applied.journal, 'utf8'));
+  assert.ok(journal.operations.some(op => op.type === 'remove_empty_space' && op.spaceUuid === 'OPPOSITE' && op.status === 'verified_success'));
+  assert.ok(journal.operations.some(op => op.type === 'workspace_focus' && op.spaceUuid === 'S' && op.status === 'verified_success'));
   const commands=await f.commands();assert.equal(commands.filter(a=>a[3]==='--destroy').length,1);assert.ok(!commands.some(a=>a[3]==='--move' || a[2]==='--create'));
+  assert.deepEqual(commands.filter(a => a[2] === '--focus'), [['-m', 'space', '--focus', '1']]);
   const data=JSON.parse(await readFile(f.dataFile,'utf8'));assert.deepEqual(data.spaces.map(s=>s.uuid),['S','OTHER','USER']);
   const count=commands.length;const again=JSON.parse((await f.cli(['apply','coding','solo','--json'])).stdout);assert.equal(again.noop,true);assert.equal((await f.commands()).length,count);
  }finally{await f.close();}
