@@ -303,6 +303,7 @@ if(args[1]==='query') {
 
 for (const version of [2,3]) test(`F1 successful public mode keeps one lease and executes the display profile once (v${version})`,async t=>{
   const f=await fixture(t),profiles=join(f.configRoot,'displayprofiles');await mkdir(profiles);
+  await writeFile(join(f.bin, 'defaults'), '#!/bin/sh\ncase "$3" in orientation) echo right ;; autohide) echo 0 ;; *) exit 1 ;; esac\n', { mode: 0o755 });
   await writeFile(join(profiles,'display-solo-primary.fish'),`#!${process.execPath}
 const fs=require('fs'),root=process.env.REVIEW_ROOT,path=root+'/data.json',data=JSON.parse(fs.readFileSync(path));
 fs.appendFileSync(root+'/profile-ran','once\\n');data.displays[0].frame.w=1600;fs.writeFileSync(path,JSON.stringify(data));
@@ -320,6 +321,8 @@ fs.appendFileSync(root+'/profile-ran','once\\n');data.displays[0].frame.w=1600;f
   const journals=await readdir(join(f.stateRoot,'runs')),journal=JSON.parse(await readFile(join(f.stateRoot,'runs',journals[0])));
   assert.equal(journal.status,'completed');assert.equal(journal.effects.filter(e=>e.type==='display_profile').length,1);
   assert.equal(journal.layoutBefore.displays[0].frame.w,1600);assert.equal(journal.verification.converged,true);
+  assert.ok(journal.logs.some(entry => entry.line.includes('Dock orientation is not left')));
+  assert.ok(journal.logs.some(entry => entry.line.includes('Dock autohide is not enabled')));
   assert.equal(existsSync(join(f.stateRoot,'execution.lock')),false);
 });
 
