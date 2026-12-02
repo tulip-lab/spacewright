@@ -12,7 +12,8 @@ import { atomicText, generationDocument, stableRead, withConfigurationWrite } fr
 import { detectMacHardware } from './lib/hardware-detection.mjs';
 
 const execFileAsync = promisify(execFile);
-const [command, file] = process.argv.slice(2);
+const command = process.argv[2];
+const file = process.argv.slice(3).find(value => !value.startsWith('--'));
 const flags = Object.fromEntries(process.argv.slice(2).filter((value) => value.startsWith('--')).map((value) => {
   const [key, ...rest] = value.slice(2).split('=');
   return [key, rest.length ? rest.join('=') : true];
@@ -104,10 +105,9 @@ try {
   else if (command === 'starter-v3') process.stdout.write(`${JSON.stringify(starterV3(), null, 2)}\n`);
   else if (command === 'validate') {
     const result = validateConfig(await load(file));
-    if (!result.valid) {
-      process.stderr.write(`${result.errors.join('\n')}\n`);
-      process.exitCode = 1;
-    }
+    if (flags.json === true) process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    else if (!result.valid) process.stderr.write(`${result.errors.join('\n')}\n`);
+    if (!result.valid) process.exitCode = 1;
   } else if (command === 'compile' || command === 'effective') {
     const candidate = await readCompiledDocument();
     if (command === 'effective') delete candidate.generated;

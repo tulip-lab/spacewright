@@ -339,6 +339,19 @@ function layoutRoles(layout, roles = []) {
   return roles;
 }
 
+function resolveLayoutMinimums(layout, apps) {
+  const resolved = clone(layout);
+  for (const region of resolved.regions || []) {
+    if (!region.fit?.minimumFrom) continue;
+    const { minimumFrom, ...fit } = region.fit;
+    const minimum = Object.hasOwn(apps, minimumFrom) && apps[minimumFrom].minimumWindowSize;
+    if (!minimum) throw new Error(`layout role “${region.role}” references an app without minimumWindowSize: ${minimumFrom}`);
+    region.fit = { ...clone(minimum), ...fit };
+  }
+  if (resolved.children) resolved.children = resolved.children.map(child => resolveLayoutMinimums(child, apps));
+  return resolved;
+}
+
 export function projectSetupToV2(config, hardwareProfileId, setupId) {
   const profile = config.hardwareProfiles?.[hardwareProfileId];
   const setup = profile?.setups?.[setupId];
@@ -347,7 +360,7 @@ export function projectSetupToV2(config, hardwareProfileId, setupId) {
   const v2 = {
     version: 2,
     metadata: { name: `${config.metadata?.name || 'SpaceWright'} · ${profile.name} · ${setup.name}` },
-    apps: clone(config.apps),
+    apps: Object.fromEntries(Object.entries(config.apps).map(([id, { minimumWindowSize, ...app }]) => [id, clone(app)])),
     ...(config.aiProviders ? { aiProviders: clone(config.aiProviders) } : {}),
     displayRoles: clone(config.displayRoles),
     workspaces: {},
@@ -380,7 +393,7 @@ export function projectSetupToV2(config, hardwareProfileId, setupId) {
       windows: clone(workspace.windows),
       variants: {
         [mode]: {
-          layout: clone(configuration.layout),
+          layout: resolveLayoutMinimums(configuration.layout, config.apps),
           command: runtimeId,
           spaceLabel: configuration.spaceLabel || `${workspace.spaceLabel}_${configurationId}`,
           ...(configuration.activation ? { activation: clone(configuration.activation) } : {}),
@@ -416,6 +429,7 @@ export function projectSetupToV2(config, hardwareProfileId, setupId) {
 export function validateV3(config) {
   const errors = validateJsonSchema(config, V3_SCHEMA);
   const warnings = [];
+  const unplacedRoles = new Map();
   if (!object(config) || config.version !== 3) return { valid: false, errors: [...errors, 'version must be 3'], warnings };
   if (errors.length) return { valid: false, errors, warnings };
   rejectUnknown(config, new Set(['version', 'metadata', 'apps', 'aiProviders', 'aiRouting', 'displayRoles', 'workspaces', 'hardwareProfiles', 'shortcuts', 'settings']), 'config', errors);
@@ -479,9 +493,27 @@ export function validateV3(config) {
     }
     for (const [configurationId, configuration] of Object.entries(workspace.configurations || {})) {
       if (!idPattern.test(configurationId)) errors.push(`${path}.configurations.${configurationId} has an invalid id`);
-      rejectUnknown(configuration, new Set(['layout', 'command', 'spaceLabel', 'activation', 'runtime']), `${path}.configurations.${configurationId}`, errors);
+      rejectUnknown(configuration, new Set(['layout', 'command', 'spaceLabel', 'activation', 'nativeWindowRoles', 'runtime']), `${path}.configurations.${configurationId}`, errors);
       if (!object(configuration.layout)) errors.push(`${path}.configurations.${configurationId}.layout is required`);
+      const configurationPath = `${path}.configurations.${configurationId}`;
+      try { resolveLayoutMinimums(configuration.layout, config.apps); }
+      catch (error) { errors.push(`${configurationPath}: ${error.message}`); }
       const roles = layoutRoles(configuration.layout);
+      const configured = configurationWindows(workspace, configuration);
+      const native = new Set(configuration.nativeWindowRoles || []);
+      for (const role of native) {
+        const window = configured.find(item => item.role === role);
+        if (!window || window.required || roles.includes(role) || configuration.activation?.role === role) {
+          errors.push(`${configurationPath}.nativeWindowRoles requires an enabled optional role without a layout region or activation dependency: ${role}`);
+        }
+      }
+      for (const { role, required } of configured) {
+        if (!required && !roles.includes(role) && !native.has(role)) {
+          unplacedRoles.set(`${workspaceId}.${configurationId}.${role}`, {
+            message: `${configurationPath}.layout does not place optional window role “${role}”`, setups: []
+          });
+        }
+      }
       for (const role of roles) if (!workspace.windows?.[role]) errors.push(`${path}.configurations.${configurationId}.layout references unknown window role “${role}”`);
       for (const [role, window] of Object.entries(workspace.windows || {})) if (window.required && !roles.includes(role)) errors.push(`${path}.configurations.${configurationId}.layout does not place required window role “${role}”`);
     }
@@ -498,12 +530,25 @@ export function validateV3(config) {
           const projected = projectSetupToV2(config, profileId, setupId);
           const result = validateV2(projected);
           for (const error of result.errors) projectionErrors.push(`${profileId}.${setupId}: ${error}`);
-          for (const warning of result.warnings) warnings.push(`${profileId}.${setupId}: ${warning}`);
+          for (const warning of result.warnings) {
+            if (!/\.layout does not place optional window role "/.test(warning)) warnings.push(`${profileId}.${setupId}: ${warning}`);
+          }
+          for (const workspaceId of Object.keys(projected.workspaces)) {
+            const setup = profile.setups[setupId];
+            const configurationId = setup.workspaceConfigurations[workspaceId] || config.workspaces[workspaceId].defaultConfiguration;
+            const workspace = config.workspaces[workspaceId];
+            for (const role of configurationWindows(workspace, workspace.configurations[configurationId])) {
+              unplacedRoles.get(`${workspaceId}.${configurationId}.${role.role}`)?.setups.push(`${profileId}.${setupId}`);
+            }
+          }
         } catch (error) { projectionErrors.push(`${profileId}.${setupId}: ${error.message}`); }
       }
     }
   }
   errors.push(...projectionErrors);
+  for (const { message, setups } of unplacedRoles.values()) {
+    warnings.push(`${message}${setups.length ? ` (${setups.join(', ')})` : ''}`);
+  }
   return { valid: errors.length === 0, errors, warnings };
 }
 

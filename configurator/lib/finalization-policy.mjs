@@ -1,6 +1,7 @@
 // Pure scope policy. Destruction always uses the full discovered occupancy,
 // never the subset selected for layout.
 import { remapTallLayout } from './config-v2.mjs';
+import { isUntitledSupportWindow } from './window-policy.mjs';
 
 export function assertWorkspaceSpaceContinuity(plan, snapshot, effects = []) {
   for (const workspace of plan.workspaces) {
@@ -73,7 +74,8 @@ export function sandboxWorkspace(snapshot, desired, runtime, selectedIds, { sand
   const intentionallyUntitled = w => titledDiaApps.has(w.app) && !w.title.trim()
     && w.role === 'AXWindow' && w.subrole === 'AXStandardWindow';
   const windows=snapshot.windows.filter(w=>(!eligibleIds || eligibleIds.has(w.id)) && !selectedIds.has(w.id) && !claimed(w)
-    && !followsSmartGitOwner(w) && !intentionallyUntitled(w)
+    && !followsSmartGitOwner(w)
+    && !desired.workspaces.some(workspace => workspace.windows.some(role => isUntitledSupportWindow(workspace, role, w))) && !intentionallyUntitled(w)
     && w.movable && w.resizable && !w.sticky && !w.minimized && !w.nativeFullscreen).sort((a,b)=>a.id-b.id);
   if (!windows.length) return null;
   const displayForRole = role => snapshot.displays.find(display => display.role === role && !display.ignored);

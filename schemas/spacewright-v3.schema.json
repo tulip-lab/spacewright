@@ -73,6 +73,15 @@
       "required": ["name", "match"],
       "properties": {
         "name": { "type": "string", "minLength": 1 },
+        "minimumWindowSize": {
+          "type": "object",
+          "properties": {
+            "minWidth": { "type": "integer", "minimum": 1 },
+            "minHeight": { "type": "integer", "minimum": 1 }
+          },
+          "anyOf": [{ "required": ["minWidth"] }, { "required": ["minHeight"] }],
+          "additionalProperties": false
+        },
         "match": {
           "type": "object",
           "required": ["appNames"],
@@ -191,11 +200,12 @@
                     "properties": {
                       "minWidth": { "type": "integer", "minimum": 1 },
                       "minHeight": { "type": "integer", "minimum": 1 },
+                      "minimumFrom": { "$ref": "#/$defs/id" },
                       "fallbackGrid": { "type": "string", "pattern": "^[1-9][0-9]*:[1-9][0-9]*:[0-9]+:[0-9]+:[0-9]+:[0-9]+$" },
                       "group": { "$ref": "#/$defs/id" },
                       "aspectRatio": { "type": "number", "exclusiveMinimum": 0 }
                     },
-                    "anyOf": [{ "required": ["minWidth"] }, { "required": ["minHeight"] }],
+                    "anyOf": [{ "required": ["minWidth"] }, { "required": ["minHeight"] }, { "required": ["minimumFrom"] }],
                     "additionalProperties": false
                   }
                 },
@@ -233,6 +243,7 @@
             { "type": "object", "required": ["type", "role"], "properties": { "type": { "const": "windowPresent" }, "role": { "$ref": "#/$defs/id" } }, "additionalProperties": false }
           ]
         },
+        "nativeWindowRoles": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/$defs/id" } },
         "runtime": { "$ref": "#/$defs/runtime" }
       },
       "additionalProperties": false

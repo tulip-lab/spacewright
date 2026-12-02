@@ -72,6 +72,21 @@ test('one service restart restores labels and settings by UUID after indexes cha
   assert.ok(!f.commands.some(a=>a[1]==='window' || a.includes('--destroy') || a.includes('--create')));
 });
 
+test('conditional service recovery cancels if AX returns while checkpointing', async () => {
+  const f = fixture();
+  const persist = f.dependencies.persist;
+  f.dependencies.persist = async value => {
+    await persist(value);
+    f.live.windows[0].hasAxReference = true;
+  };
+  assert.equal(await recoverYabai({
+    ...f.dependencies, shouldRestart: current => current.windows[0].hasAxReference === false
+  }), null);
+  assert.deepEqual(f.saves, ['saved']);
+  assert.deepEqual(f.consumed, []);
+  assert.deepEqual(f.commands, []);
+});
+
 test('a refreshed app display name preserves recovery with the same process fingerprint',async()=>{
   const f=fixture(),mutate=f.dependencies.mutate;
   f.live.windows[0].app='zoom.us';

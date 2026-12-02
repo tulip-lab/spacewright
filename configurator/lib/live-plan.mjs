@@ -7,7 +7,7 @@ import { buildDesiredState, buildExecutionPlan, compareState } from './state-eng
 const execFileAsync = promisify(execFile);
 
 export async function planDesktop({ config, runtime, target, snapshot, machine, stateRoot, signal,
-  contextSnapshot, sandboxWindowIds, displayProfile, displayPrepared, attemptedOptionalWindows }) {
+  contextSnapshot, sandboxWindowIds, displayProfile, displayPrepared, attemptedOptionalWindows, allowOptionalAxRecovery }) {
   const options = { contextSnapshot, sandboxWindowIds, displayBindings: currentDisplayBindings(snapshot, machine),
     displayKinds: machine.displayKinds };
   let desired = buildDesiredState(config, runtime, target, snapshot, options);
@@ -29,7 +29,7 @@ export async function planDesktop({ config, runtime, target, snapshot, machine, 
       // This read only determines whether an absent optional app can be reopened.
     }
   }
-  const planning = { attemptedOptionalWindows, runningApps, displayPrepared };
+  const planning = { attemptedOptionalWindows, runningApps, displayPrepared, allowOptionalAxRecovery };
   const comparison = compareState(snapshot, desired, machine, { ...planning, spaceLabelHints });
   const plan = buildExecutionPlan(snapshot, desired, comparison, planning);
   return { desired, comparison, plan };

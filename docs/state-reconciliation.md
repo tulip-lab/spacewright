@@ -47,10 +47,8 @@ fresh UUID lookup, never cached Space indexes. A new immutable plan is required
 before any window layout. Persistent AX failure stops without a second restart.
 Other errors, cancellation and total-deadline expiry never trigger recovery.
 A real native window with missing AX information still occupies its Space for cleanup.
-An optional window without an AX reference is reported as unavailable and is
-not arranged until a later run can select it. Most optional roles do not trigger
-Space observation or a yabai restart, so other available roles can still be
-arranged.
+Most optional roles report an unavailable window without requesting Space
+observation or a yabai restart. Other available roles can still be arranged.
 For the Outlook helper in an active `primary_helper` mail workspace, an AX-less
 window already in the labeled mail Space reserves its mail region. Layout first
 tries Outlook's AppleScript bounds interface in place, avoiding a Space switch.
@@ -60,8 +58,22 @@ bounds cannot be verified, the current mail arrangement is held while other
 workspaces continue. Outlook outside the destination can still get one bounded
 reopen followed by observation. A stopped optional app is never launched.
 Required windows retain the bounded observation and recovery path.
-Optional Notes and Reminders can receive one bounded visit to their configured
-Space before layout when exactly one matching window there lacks an AX reference.
+Optional Calendar, Notes and Reminders can receive one bounded Space visit when a
+matching window lacks an AX reference. A unique Calendar window can also be
+observed in another managed Space on the same display after a topology change.
+An optional visit restores the previously visible Space on the observed display
+and then restores the original focus.
+In Auto, at least two distinct app processes with identifiable Calendar, Notes,
+or Reminders windows that still lack AX access after observation can use the same
+guarded service recovery. The preview lists these windows and the conditional
+restart. Immediately before restart, recovery checks the original windows and
+looks again for usable alternatives. A single unavailable optional app, a
+disabled budget, or a desktop that fails the recovery preflight leaves other
+available roles free to arrange. If references are still missing after recovery,
+Auto reports the affected optional roles as skipped.
+GTD Support leaves untitled optional Dia windows in place, even when the role
+requires a title. They remain visible to Space-occupancy checks and are
+excluded from Sandbox. Once titled, they can participate in the normal layout.
 For an optional multi-window role with selectable AX windows, those known windows
 can be laid out while other AX-less surfaces produce `optional_windows_unavailable`
 warnings. Required multi-window roles retain bounded AX observation and
@@ -101,8 +113,9 @@ and execution budgets apply throughout.
 `--profile=ID`. It compiles the current v2 configuration, then compares exact
 Space labels, display bindings, window selectors, Space membership, and
 pixel geometry with the fresh snapshot. Grid verification uses the usable macOS
-display frame plus yabai padding and edge gaps, with a two-pixel rounding
-tolerance. `settings.tallTopPercent` is applied to the same grids in planning,
+display frame plus the target Space's yabai padding and edge gaps, keyed by
+Space UUID. New Spaces use yabai's global defaults. The rounding tolerance is
+two points. `settings.tallTopPercent` is applied to the same grids in planning,
 execution and verification; 50/50 cannot satisfy a configured 49/51 split.
 Canvas regions can declare `fit.minWidth` and `fit.minHeight` in macOS points.
 If the requested region is too small, planning uses `fit.fallbackGrid` when it
@@ -193,7 +206,9 @@ are removed.
 Only workspaces with change drift are invoked. Single-workspace execution never
 collects Sandbox, globally orders or finalizes other workspaces. An aggregate-mode workspace batch or
 detected empty-Space/order drift ends with one closed mode finalization step;
-Sandbox objects and geometry are already pinned in the plan before execution.
+Sandbox objects and geometry are already pinned in the plan before execution. A
+preflight census change that settles back to the same plan leaves the
+automatic replan available for later changes during the run.
 For an aggregate plan with more hidden resize operations than its retry budget,
 the plan can focus each affected Space once before resizing and restore focus
 after all that Space's resizes. Known batch focus uses confirmation rather than
@@ -201,10 +216,18 @@ consuming per-window resize retries.
 With an external display and Sidecar, Sandbox collects extra windows on the
 external display and preserves their sizes. Sidecar hosts its assigned
 workspaces, and an unknown minimum window size cannot prevent their arrangement.
-The final step only consumes listed cleanup and ordering objects. Explicit focus
+An unrelated window can open or close while a pinned workspace runs. Each
+layout command resolves its selected window and destination Space again.
+A changed selected identity or ownership invalidates the plan. A window opened
+during Auto can join a configured role only through bounded replanning. The
+Sandbox set is limited to the windows from the original plan. Before destroying
+a listed Space, the executor checks fresh occupancy and verifies that another
+Space will remain on that display. The final step only consumes listed cleanup
+and ordering objects. Explicit focus
 orchestration is applied last. Closed postprocessors retain their anchors and
 fixed object lists. Public Fish wrappers dispatch the fixed backend. Output, the plan,
-before/after snapshots, exact per-command lifecycle, and verification are
+before/after snapshots, exact per-command lifecycle, package version, source
+commit when available, configuration hash, resolved setup and verification are
 written to:
 
 ```text
@@ -214,8 +237,8 @@ $SPACEWRIGHT_STATE_ROOT/runs/<run-id>.json
 Tiny unselected, non-resizable `AXDialog` helpers with verified native bounds
 (at most 100×40 points) are retained in discovery and fresh Space-occupancy
 checks but excluded from the layout object census. Recreating one while moving
-its parent does not invalidate the plan. Ordinary dialogs, selected objects and
-new layout windows still require unchanged identities or a new plan.
+its parent does not invalidate the plan. Selected objects and new windows that change selection still require
+unchanged identities or a new plan.
 
 After execution, SpaceWright discovers state again. If executable drift remains
 and reconciliation is enabled, it performs one retry and verifies once more.

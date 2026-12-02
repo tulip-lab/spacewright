@@ -82,7 +82,7 @@ export function assertRecoveryContinuity(checkpoint, snapshot) {
 // All commands, writes and waits are supplied by the lease-owning caller. This
 // module never bypasses cancellation, total deadlines or the operation journal.
 export async function recoverYabai({ discover, query, mutate, persist, check, consume, resume, expectedSnapshot,
-  delay = ms => new Promise(resolve => setTimeout(resolve, ms)) }) {
+  shouldRestart = () => true, delay = ms => new Promise(resolve => setTimeout(resolve, ms)) }) {
   let checkpoint = resume;
   const checkedDiscovery = async () => { await check(); const value = await discover(); await check(); return value; };
   const continuity = snapshot => {
@@ -98,6 +98,7 @@ export async function recoverYabai({ discover, query, mutate, persist, check, co
   };
   if (!checkpoint) {
     const before = await checkedDiscovery();
+    if (!shouldRestart(before)) return null;
     recoveryPreview(before);
     if (expectedSnapshot) assertServiceRecoveryInput(expectedSnapshot,before);
     const settings = {};
@@ -122,6 +123,7 @@ export async function recoverYabai({ discover, query, mutate, persist, check, co
     // Persist before consuming the restart budget or touching the service.
     await persist(checkpoint);
     const fresh = await checkedDiscovery();
+    if (!shouldRestart(fresh)) return null;
     if (expectedSnapshot) assertServiceRecoveryInput(expectedSnapshot,fresh);
     continuity(fresh);
     if (checkpoint.spaces.some(s => {

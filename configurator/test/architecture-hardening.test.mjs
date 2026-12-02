@@ -51,6 +51,11 @@ if(kind==='config') {
 }
 if(kind==='query') {
  const key=args[2].slice(2); let result=data[key];
+ if (key==='windows' && !args[3] && data.preflightBlip) {
+  data.windowQueries=(data.windowQueries || 0)+1;
+  if (data.windowQueries===2) result=[...result, data.preflightBlip];
+  fs.writeFileSync(process.env.MOCK_DATA,JSON.stringify(data));
+ }
  if(key==='spaces' && !args[3] && data.pendingFocus) {
   if(data.pendingFocus.polls-- === 0) {
    data.spaces.forEach(s=>s['has-focus']=s.index===data.pendingFocus.index);
@@ -67,7 +72,7 @@ if(data.delay)Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,data.del
 if(data.fail || data.failId===Number(args[2])) process.exit(7);
 if(kind==='window') {
  const w=data.windows.find(w=>w.id===Number(args[2])); if(!w)process.exit(3);
-if(!data.ineffective && (!data.resizeNeedsFocus || command!=='--grid' || data.spaces.some(s=>s.index===w.space && s['has-focus']))) {
+if(!data.ineffective && data.ineffectiveWindowId!==w.id && (!data.resizeNeedsFocus || command!=='--grid' || data.spaces.some(s=>s.index===w.space && s['has-focus']))) {
  if(command==='--space') {w.space=Number(args[4]);w.display=data.spaces.find(s=>s.index===w.space).display;}
  if(command==='--grid') {const [rows,cols,x,y,width,height]=args[4].split(':').map(Number); const f=data.displays.find(d=>d.index===w.display).frame; w.frame={x:f.x+f.w*x/cols,y:f.y+f.h*y/rows,w:f.w*width/cols,h:f.h*height/rows};}
  if(command==='--grid' && data.lateWindows) {data.windows.push(...data.lateWindows);delete data.lateWindows;}
@@ -86,7 +91,7 @@ if(kind==='space' && args[2]==='--focus') {
   const target=data.spaces.find(s=>s.index===index);
   for(const space of data.spaces.filter(s=>s.display===target.display))space['is-visible']=space.index===index;
  }
- if(data.axObservation && !data.axRequiresService)for(const w of data.windows.filter(w=>w.space===index))Object.assign(w,{'has-ax-reference':true,'can-move':!data.axNeedsRefresh,'can-resize':true,role:'AXWindow',subrole:'AXStandardWindow',title:'Observed'});
+ if(data.axObservation && !data.axRequiresService)for(const w of data.windows.filter(w=>w.space===index && (!data.axObservedApp || w.app===data.axObservedApp)))Object.assign(w,{'has-ax-reference':true,'can-move':!data.axNeedsRefresh,'can-resize':true,role:'AXWindow',subrole:'AXStandardWindow',title:'Observed'});
 }
 if(kind==='space' && command==='--destroy') {
  const removed=data.spaces.find(s=>s.index===Number(args[2]));data.spaces=data.spaces.filter(s=>s!==removed);
@@ -116,7 +121,7 @@ fs.writeFileSync(process.env.MOCK_DATA,JSON.stringify(d));
   return {directory,configRoot,stateRoot,dataFile,env,cli,setData,commands,close:()=>rm(directory,{recursive:true,force:true})};
 }
 
-test('auto mode replans once for a late configured window and leaves newly opened unrelated windows alone', async () => {
+test('auto mode retains its one replan after a transient preflight window disappears', async () => {
   const config = starterV3();
   config.apps.chat = { name: 'Chat', match: { appNames: ['Fixture Chat'] } };
   config.workspaces.coding.windows.helper = { app: 'chat', required: false };
@@ -135,6 +140,7 @@ test('auto mode replans once for a late configured window and leaves newly opene
     await f.setData(data => {
       Object.assign(data.displays[0], { 'is-built-in': false, frame: { x: 0, y: 0, w: 900, h: 1200 } });
       Object.assign(data.spaces[0], { label: 'coding_tall', 'has-focus': true, 'is-visible': true });
+      data.preflightBlip = { ...data.windows[0], id: 20, pid: 200, app: 'Transient' };
       data.lateWindows = [
         { ...data.windows[0], id: 21, pid: 201, app: 'Fixture Chat', title: 'Chat' },
         { ...data.windows[0], id: 22, pid: 202, app: 'Unrelated', title: 'Unrelated' }
@@ -152,6 +158,133 @@ test('auto mode replans once for a late configured window and leaves newly opene
     assert.equal(commands.filter(args => args[1] === 'window' && args[2] === '10').length, 1);
     assert.ok(commands.some(args => args[1] === 'window' && args[2] === '21'));
     assert.ok(!commands.some(args => args[1] === 'window' && args[2] === '22'));
+  } finally { await f.close(); }
+});
+
+for (const observeRestoresAx of [false, true]) {
+  test(`Wide + Sidecar Auto ${observeRestoresAx ? 'leaves a single unavailable app to the existing skipped path' : 'recovers two optional apps before layout'}`, async () => {
+    const config = starterV3();
+    for (const app of ['Notes', 'Calendar', 'Reminders', 'Terminal']) {
+      config.apps[app.toLowerCase()] = { name: app, match: { appNames: [app] } };
+    }
+    const coding = config.workspaces.coding;
+    coding.windows.notes = { app: 'notes', required: false };
+    coding.configurations.wide.layout = { type: 'canvas', regions: [
+      { role: 'notes', grid: '1:2:0:0:1:1' }, { role: 'editor', grid: '1:2:1:0:1:1' }
+    ] };
+    config.workspaces.control = { name: 'Control', spaceLabel: 'control', defaultConfiguration: 'ipad',
+      windows: { terminal: { app: 'terminal', required: true } },
+      configurations: { ipad: { layout: { type: 'window', role: 'terminal' } } } };
+    config.workspaces.calendar = { name: 'Calendar', spaceLabel: 'calendar', defaultConfiguration: 'ipad',
+      windows: { reminders: { app: 'reminders', required: true }, calendar: { app: 'calendar', required: false } },
+      configurations: { ipad: { layout: { type: 'canvas', regions: [
+        { role: 'calendar', grid: '1:2:0:0:1:1' }, { role: 'reminders', grid: '1:2:1:0:1:1' }
+      ] } } } };
+    const setup = config.hardwareProfiles.mac_mini.setups.wide_sidecar;
+    setup.lanes[1].workspaceOrder = ['control', 'calendar'];
+    Object.assign(setup.workspaceConfigurations, { control: 'ipad', calendar: 'ipad' });
+    const f = await fixture(config);
+    try {
+      f.env.SPACEWRIGHT_BANNER_DISABLE = '1';
+      await writeFile(join(f.directory, 'bin', 'sysctl'), '#!/bin/sh\necho Macmini9,1\n', { mode: 0o755 });
+      await writeFile(join(f.stateRoot, 'machine.json'), JSON.stringify({
+        version: 2, hardwareProfile: 'mac_mini', hardwareProfileConfirmed: true, displayBindings: { wide: 'D', sidecar: 'IPAD' },
+        displayKinds: { IPAD: 'sidecar' }, topologySelections: { 'external:wide+sidecar:wide': 'wide_sidecar' }
+      }));
+      await f.setData(data => {
+        data.axObservation = observeRestoresAx;
+        if (observeRestoresAx) data.axObservedApp = 'Notes';
+        data.resizeNeedsFocus = true;
+        data.displays[0]['is-built-in'] = false;
+        data.displays.push({ index: 2, uuid: 'IPAD', frame: { x: 1200, y: 0, w: 900, h: 700 } });
+        Object.assign(data.spaces[0], { label: 'coding_wide', 'has-focus': true, 'is-visible': true });
+        data.spaces.push(
+          { index: 2, uuid: 'OTHER-WIDE', display: 1, label: 'personal', type: 'float' },
+          { index: 3, uuid: 'CONTROL', display: 2, label: 'control_ipad', type: 'float', 'is-visible': false },
+          { index: 4, uuid: 'CALENDAR', display: 2, label: 'calendar_ipad', type: 'float', 'is-visible': true }
+        );
+        const editor = data.windows[0];
+        editor.frame.x = 600;
+        const missing = { title: '', role: '', 'has-ax-reference': false, 'can-move': false, 'can-resize': false };
+        data.windows.push(
+          { ...editor, ...missing, id: 11, pid: process.pid, app: 'Notes', frame: { x: 0, y: 450, w: 600, h: 450 } },
+          { ...editor, ...missing, id: 12, pid: process.ppid, app: 'Calendar', space: 3, display: 2, frame: { x: 1200, y: 0, w: 450, h: 700 } },
+          { ...editor, id: 13, pid: 103, app: 'Reminders', space: 4, display: 2, frame: { x: 1650, y: 0, w: 450, h: 700 } },
+          { ...editor, id: 14, pid: 104, app: 'Terminal', space: 3, display: 2, frame: { x: 1200, y: 0, w: 900, h: 700 } }
+        );
+      });
+      const preview = JSON.parse((await f.cli(['mode', 'auto', '--dry-run', '--json'])).stdout);
+      assert.deepEqual(preview.plan.optionalAxRecovery?.windows.map(window => window.app).sort(), ['Calendar', 'Notes'],
+        JSON.stringify({ spaces: preview.plan.workspaces.map(w => [w.label, w.targetSpace?.uuid]), preparations: preview.plan.preparations }));
+      assert.deepEqual(await f.commands(), []);
+      const output = await f.cli(['mode', 'auto']);
+      const result = JSON.parse(output.stdout.replace(/\nSPACEWRIGHT_VERIFIED\n$/, ''));
+      assert.equal(result.status, 'completed');
+      assert.equal(result.verification.converged, true);
+      const journal = JSON.parse(await readFile(result.journal, 'utf8'));
+      assert.equal(journal.serviceRecovery?.status, observeRestoresAx ? undefined : 'completed');
+      assert.equal((await f.commands()).filter(args => args[0] === '--restart-service').length, observeRestoresAx ? 0 : 1);
+      const notes = journal.after.windows.find(window => window.id === 11);
+      assert.equal(notes.space, 1);
+      assert.deepEqual(notes.frame, { x: 0, y: 0, w: 600, h: 900 });
+      assert.equal(journal.after.windows.find(window => window.id === 12).space, observeRestoresAx ? 3 : 4);
+      assert.deepEqual(result.layoutIssues.filter(issue => issue.kind === 'skipped').map(issue => issue.role),
+        observeRestoresAx ? ['calendar'] : []);
+    } finally { await f.close(); }
+  });
+}
+
+test('auto mode leaves an untitled Dia surface in place and lays out the titled window', async () => {
+  const config = starterV3();
+  config.settings = { cleanupEmptySpaces: 'all' };
+  config.apps.dia = { name: 'Dia', match: { appNames: ['Dia'] } };
+  config.workspaces.support = {
+    name: 'Support', spaceLabel: 'support', defaultConfiguration: 'wide',
+    windows: { dia: { app: 'dia', required: false, selector: { non_empty_title: true } } },
+    configurations: { wide: {
+      layout: { type: 'canvas', regions: [{ role: 'dia', grid: '1:2:0:0:1:1' }] },
+      runtime: { runner: 'gtd_support', runnerOptions: { mode: 'wide' } }
+    } }
+  };
+  config.hardwareProfiles.mac_mini.setups.single_wide.lanes[0].workspaceOrder.push('support');
+  const f = await fixture(config);
+  try {
+    f.env.SPACEWRIGHT_BANNER_DISABLE = '1';
+    await writeFile(join(f.directory, 'bin', 'sysctl'), '#!/bin/sh\necho Macmini9,1\n', { mode: 0o755 });
+    await writeFile(join(f.stateRoot, 'machine.json'), JSON.stringify({
+      version: 2, hardwareProfile: 'mac_mini', hardwareProfileConfirmed: true, displayBindings: { wide: 'D' },
+      topologySelections: { 'external:wide': 'single_wide' }
+    }));
+    await f.setData(data => {
+      data.displays[0]['is-built-in'] = false;
+      Object.assign(data.spaces[0], { label: 'coding_wide', 'has-focus': true, 'is-visible': true });
+      data.spaces.push({ index: 2, uuid: 'SUPPORT', display: 1, label: 'support_wide', type: 'float' });
+      data.spaces.push({ index: 3, uuid: 'UNTITLED', display: 1, label: '', type: 'float' });
+      const dia = { ...data.windows[0], pid: 101, app: 'Dia', role: 'AXWindow', subrole: 'AXStandardWindow', 'has-ax-reference': true };
+      data.windows.push({ ...dia, id: 21, title: 'Browser', space: 2, frame: { x: 50, y: 0, w: 800, h: 540 } });
+      data.windows.push({ ...dia, id: 22, title: '', space: 3, frame: { x: 15, y: 87, w: 928, h: 544 } });
+      data.ineffectiveWindowId = 22;
+    });
+    const preview = JSON.parse((await f.cli(['mode', 'auto', '--dry-run', '--json'])).stdout);
+    assert.ok(preview.plan.warnings.some(warning => warning.code === 'untitled_support_window_retained' && warning.windowIds.includes(22)));
+    assert.equal(preview.plan.actions.find(action => action.type === 'resize_window' && action.windowId === 21)?.grid, '1:2:0:0:1:1');
+    assert.ok(!preview.plan.selectedWindows.some(window => window.id === 22));
+    assert.ok(!preview.plan.actions.some(action => action.spaceUuid === 'UNTITLED'));
+    assert.deepEqual(await f.commands(), []);
+
+    const output = await f.cli(['mode', 'auto']);
+    const result = JSON.parse(output.stdout.replace(/\nSPACEWRIGHT_VERIFIED\n$/, ''));
+    assert.equal(result.status, 'completed');
+    assert.ok(result.layoutIssues.some(issue => issue.kind === 'skipped' && /untitled Dia/.test(issue.message)));
+    const data = JSON.parse(await readFile(f.dataFile, 'utf8'));
+    assert.deepEqual(data.windows.find(window => window.id === 21).frame, { x: 0, y: 0, w: 600, h: 900 });
+    assert.deepEqual(data.windows.find(window => window.id === 22).frame, { x: 15, y: 87, w: 928, h: 544 });
+    assert.equal(data.windows.find(window => window.id === 22).space, 3);
+    assert.ok(!((await f.commands()).some(args => args[1] === 'window' && args[2] === '22')));
+
+    await f.setData(next => { next.windows.find(window => window.id === 22).title = 'Loaded tab'; });
+    const after = JSON.parse((await f.cli(['mode', 'auto', '--dry-run', '--json'])).stdout);
+    assert.ok(after.plan.selectedWindows.some(window => window.workspaceId === 'support' && window.id === 22));
   } finally { await f.close(); }
 });
 

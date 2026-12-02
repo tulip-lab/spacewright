@@ -93,7 +93,8 @@ try {
             verify:async()=>{relation=await verifyPreparation(preparation,{discover:()=>discoverState(envelope.machine,{deadline:phaseDeadline,signal:abort.signal}),check,poll:()=>consumeBudget(stateRoot,'confirmation')});return relation;}});
         } catch(error) {
           if (!preparation.bestEffort || commandExitCode == null || commandExitCode === 130 || abort.signal.aborted
-            || Date.now() >= deadline || commandExitCode === 124 && preparation.type !== 'outlook_native_bounds') throw error;
+            || Date.now() >= deadline || commandExitCode === 124
+              && !['outlook_native_bounds', 'observe_space'].includes(preparation.type)) throw error;
           relation={before:preparation.window,after:[],outcome:'optional_unavailable',requiresReplan:true};
         }
       } finally {
@@ -102,9 +103,19 @@ try {
             if (value.completeness === 'complete') return value;
             throw Object.assign(new Error(`focus restoration discovery incomplete: ${value.message}`), { code: 'SPACEWRIGHT_FOCUS_PENDING' });
           }, discoverFocus, { check: () => assertExecutionAllowed(stateRoot), poll: () => consumeBudget(stateRoot, 'confirmation') });
-          const space=snapshot.spaces.find(s=>s.uuid===preparation.returnSpaceUuid);
+          const previousOnDisplay = snapshot.spaces.find(s => s.uuid === preparation.returnDisplaySpaceUuid);
+          if (preparation.returnDisplaySpaceUuid && (!previousOnDisplay
+            || snapshot.displays.find(d => d.index === previousOnDisplay.display)?.uuid !== preparation.displayUuid)) {
+            throw new Error('original visible Space changed display during observation');
+          }
+          if (previousOnDisplay && !previousOnDisplay.visible && previousOnDisplay.uuid !== preparation.returnSpaceUuid) {
+            await mutate(['-m', 'space', '--focus', String(previousOnDisplay.index)],
+              {type:'preparation_focus_restore',spaceUuid:previousOnDisplay.uuid,reversible:false},confirmFocus(snapshot,previousOnDisplay.uuid));
+          }
+          const current = previousOnDisplay && !previousOnDisplay.visible ? await discoverFocus() : snapshot;
+          const space=current.spaces.find(s=>s.uuid===preparation.returnSpaceUuid);
           if(!space)throw new Error('original focus Space disappeared');
-          if(!space.focused)await mutate(['-m','space','--focus',String(space.index)],{type:'preparation_focus_restore',spaceUuid:space.uuid,reversible:false},confirmFocus(snapshot,space.uuid));
+          if(!space.focused)await mutate(['-m','space','--focus',String(space.index)],{type:'preparation_focus_restore',spaceUuid:space.uuid,reversible:false},confirmFocus(current,space.uuid));
         }
       }
       if (relation?.outcome === 'optional_unavailable') {

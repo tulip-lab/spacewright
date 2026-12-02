@@ -50,9 +50,13 @@ switch "$command_name"
         test -n "$config_file"; or set config_file "$SPACEWRIGHT_CONFIG_ROOT/config.v2.json"
         command node "$package_root/configurator/cli.mjs" compile "$config_file"
     case config-v3-check
+        argparse json -- $argv
+        or exit 2
         set -l config_file $argv[1]
         test -n "$config_file"; or set config_file "$SPACEWRIGHT_CONFIG_ROOT/config.v3.json"
-        command node "$package_root/configurator/cli.mjs" validate "$config_file"
+        set -l options
+        set -q _flag_json; and set options --json
+        command node "$package_root/configurator/cli.mjs" validate "$config_file" $options
     case config-v3-compile
         set -l config_file $argv[1]
         test -n "$config_file"; or set config_file "$SPACEWRIGHT_CONFIG_ROOT/config.v3.json"

@@ -2,6 +2,7 @@ import { sameWindowIdentity } from './recovery.mjs';
 import { windowOccupiesSpace } from './finalization-policy.mjs';
 import { selectorResult,assertWindowCensus,WINDOWS_CHANGED } from './window-policy.mjs';
 import { geometryMatches } from './state-engine.mjs';
+import { geometryForSpace } from './grid-geometry.mjs';
 
 export async function confirmPendingMutation(verify, discover, {poll, check, delay=ms=>new Promise(resolve=>setTimeout(resolve,ms))}) {
   for(let attempt=0;attempt<5;attempt++) {
@@ -20,13 +21,16 @@ function complete(snapshot) {
   if(!Number.isFinite(age) || age<0 || age>15000)throw new Error('discovery expired; replan required');
   return snapshot;
 }
-export function validatePlanObjects(plan,snapshot) {
+export function validatePlanObjects(plan,snapshot,workspaceId) {
   complete(snapshot);
-  if(plan.scope==='mode') {
+  if(plan.scope==='mode' && workspaceId === undefined) {
     assertWindowCensus(plan.preconditions.windows,snapshot.windows,plan.selectedWindows);
   }
-  for(const expected of plan.selectedWindows) {
-    const current=snapshot.windows.find(w=>w.id===expected.id);
+  const selected = plan.selectedWindows.filter(window => workspaceId === undefined || window.workspaceId === workspaceId);
+  for(const expected of selected) {
+    const matches = snapshot.windows.filter(w => w.id === expected.id);
+    if (matches.length !== 1) throw new Error('fixed object precondition changed; replan required');
+    const [current] = matches;
     if (!sameWindowIdentity(expected, current) || !selectorResult(current, {
       windowId: expected.id, appNames: [expected.app], selector: expected.selector
     }).matches) {
@@ -36,8 +40,8 @@ export function validatePlanObjects(plan,snapshot) {
   }
   return snapshot;
 }
-function displayFor(snapshot,expected) {
-  const display=snapshot.displays.find(d=>d.uuid===expected?.uuid);
+function displayFor(snapshot,expected,spaceUuid) {
+  const display=geometryForSpace(snapshot.displays.find(d=>d.uuid===expected?.uuid),spaceUuid);
   if(!display || display.ignored || snapshot.displays.filter(d=>d.uuid===display.uuid).length!==1 || JSON.stringify(display.frame)!==JSON.stringify(expected.frame) || JSON.stringify(display.gridGeometry)!==JSON.stringify(expected.gridGeometry))throw new Error('planned display/grid geometry changed; replan required');
   return display;
 }
@@ -126,14 +130,15 @@ async function resizeWithFocusRetry({ before, resolve, apply, query, discover, m
 }
 
 export async function executePinnedWorkspace(plan,workspaceId,{discover,mutate,retryResize,createdSpaces={},registerCreated=async()=>{}}) {
-  const query=discover;discover=async()=>validatePlanObjects(plan,await query());
+  const query=discover;
   const byId=plan.workspaces.filter(w=>w.workspaceId===workspaceId);
   const matches=byId.length?byId:plan.workspaces.filter(w=>w.runtimeId===workspaceId);
   if(matches.length!==1)throw new Error('workspace outside fixed plan or runtime id is ambiguous');
   const workspace=matches[0];
+  discover=async()=>validatePlanObjects(plan,await query(),workspace.workspaceId);
   let uuid=workspace.targetSpace?.uuid || createdSpaces[workspace.workspaceId];
   let snapshot=complete(await discover());
-  const display=displayFor(snapshot,workspace.targetDisplay);
+  const display=displayFor(snapshot,workspace.targetDisplay,uuid);
   const creating=!uuid;
   if(creating) {
     if(!plan.actions.some(a=>a.type==='ensure_space' && a.workspaceId===workspace.workspaceId) || snapshot.spaces.some(s=>s.label===workspace.label))throw new Error('unplanned Space creation; replan required');
@@ -160,7 +165,7 @@ export async function executePinnedWorkspace(plan,workspaceId,{discover,mutate,r
       const space = resolveSpace(current);
       initialSnapshot = null;
       const operation=action.type==='move_space'?'--display':'--label';
-      const currentDisplay=displayFor(current,workspace.targetDisplay);
+      const currentDisplay=displayFor(current,workspace.targetDisplay,uuid);
       const value=operation==='--display'?String(currentDisplay.index):workspace.label;
       await mutate(['-m','space',String(space.index),operation,value],{type:action.type,spaceUuid:uuid,workspaceId:workspace.workspaceId,reversible:false},s=>{const live=s.spaces.find(x=>x.uuid===uuid);return operation==='--display'?live?.display===currentDisplay.index:live?.label===value;});
     }
@@ -179,7 +184,7 @@ export async function executePinnedWorkspace(plan,workspaceId,{discover,mutate,r
         const current = snapshot.windows.find(w => w.id === expected.id);
         if(!sameWindowIdentity(expected,current) || !selectorResult(current,{windowId:expected.id,appNames:[expected.app],selector:expected.selector}).matches)throw new Error('planned window identity/precondition changed; replan required');
         const space=spaceFor(snapshot,uuid,[workspace.label,workspace.targetSpace?.label || '']);
-        const display=displayFor(snapshot,workspace.targetDisplay);
+        const display=displayFor(snapshot,workspace.targetDisplay,uuid);
         const intent={type:action.type,windowId:expected.id,identity:expected,spaceUuid:uuid,targetDisplayUuid:display.uuid,recoveryCandidate:current,recoverySpaceUuid:snapshot.spaces.find(s=>s.index===current.space)?.uuid,reversible:true};
         if(action.type==='move_window') {
           await mutate(['-m','window',String(expected.id),'--space',String(space.index)],intent,s=>sameWindowIdentity(expected,s.windows.find(w=>w.id===expected.id)) && s.windows.find(w=>w.id===expected.id)?.space===s.spaces.find(x=>x.uuid===uuid)?.index);
@@ -189,9 +194,10 @@ export async function executePinnedWorkspace(plan,workspaceId,{discover,mutate,r
           for(const [op,value] of commands) {
             const resolve = snapshot => {
               const space = spaceFor(complete(snapshot), uuid, [workspace.label]);
-              const display = displayFor(snapshot, workspace.targetDisplay);
-              const window = snapshot.windows.find(w => w.id === expected.id);
-              if (!sameWindowIdentity(expected, window) || window.space !== space.index || space.display !== display.index) {
+              const display = displayFor(snapshot, workspace.targetDisplay, uuid);
+              const windows = snapshot.windows.filter(window => window.id === expected.id);
+              const [window] = windows;
+              if (windows.length !== 1 || !sameWindowIdentity(expected, window) || window.space !== space.index || space.display !== display.index) {
                 throw new Error('planned resize window or Space changed; replan required');
               }
               return { space, display, window };
@@ -231,7 +237,6 @@ export async function executePinnedWorkspace(plan,workspaceId,{discover,mutate,r
   return createdSpaces;
 }
 export async function executePinnedCleanup(plan,{discover,mutate}) {
-  const query=discover;discover=async()=>validatePlanObjects(plan,await query());
   for(const action of plan.actions.filter(a=>a.type==='remove_empty_space')) {
     const snapshot=complete(await discover());
     const space=spaceFor(snapshot,action.spaceUuid,[action.label]);
@@ -243,15 +248,15 @@ export async function executePinnedCleanup(plan,{discover,mutate}) {
   }
 }
 export async function executePinnedOrder(plan,{discover,mutate,createdSpaces={}}) {
-  const query=discover;discover=async()=>validatePlanObjects(plan,await query());
   if(!plan.actions.some(a=>a.type==='order_spaces'))return;
   const order=plan.actions.find(a=>a.type==='order_spaces');
   for(const displayUuid of new Set(plan.workspaces.map(w=>w.targetDisplay?.uuid).filter(Boolean))) {
     const workspaces=plan.workspaces.filter(w=>w.targetDisplay?.uuid===displayUuid && (w.targetSpace || createdSpaces[w.workspaceId]) && (!order.spaces || order.spaces.some(s=>s.workspaceId===w.workspaceId)));
     let previous=null;
     for(const workspace of workspaces) {
-      const snapshot=complete(await discover()), display=displayFor(snapshot,workspace.targetDisplay);
-      const uuid=workspace.targetSpace?.uuid || createdSpaces[workspace.workspaceId], space=spaceFor(snapshot,uuid,[workspace.label]);
+      const uuid=workspace.targetSpace?.uuid || createdSpaces[workspace.workspaceId];
+      const snapshot=complete(await discover()), display=displayFor(snapshot,workspace.targetDisplay,uuid);
+      const space=spaceFor(snapshot,uuid,[workspace.label]);
       if(space.display!==display.index)throw new Error('order target display changed');
       if(previous) {
         const anchor=spaceFor(snapshot,previous,[...plan.workspaces.map(w=>w.label)]);

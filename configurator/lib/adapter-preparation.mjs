@@ -1,6 +1,6 @@
 import { selectRole, workspaceIsActive, finalWindowOwners, isTransientTooltip } from './window-policy.mjs';
 import { sameWindowIdentity } from './recovery.mjs';
-import { gridFrame } from './grid-geometry.mjs';
+import { geometryForSpace, gridFrame } from './grid-geometry.mjs';
 
 function framesMatch(a, b, tolerance = 2) {
   return Boolean(a && b && ['x', 'y', 'w', 'h'].every(key => Math.abs(a[key] - b[key]) <= tolerance));
@@ -19,7 +19,7 @@ export function nativeOutlookLayout(snapshot, workspace, role, space, display) {
   if (!axless.length) return null;
   const [window] = axless;
   const grid = workspace.layout.find(region => region.role === role.role)?.grid;
-  const expectedFrame = gridFrame(display, grid);
+  const expectedFrame = gridFrame(geometryForSpace(display, space.uuid), grid);
   const canAdjust = onTarget.length === 1 && Boolean(window.processFingerprint)
     && expectedFrame?.w > 0 && expectedFrame?.h > 0;
   return { window, grid, expectedFrame, candidateWindowIds: candidates.map(candidate => candidate.id), canAdjust, matches: canAdjust && framesMatch(expectedFrame, window.frame) };
@@ -33,12 +33,13 @@ function nativeOutlookWindow(preparation, snapshot) {
     || display.ignored || space.display !== display.index || !sameWindowIdentity(preparation.window, window)
     || window.app !== 'Microsoft Outlook' || window.space !== space.index || window.display !== display.index
     || window.minimized || window.hidden || window.sticky || window.nativeFullscreen || !window.frameVerified
-    || !framesMatch(preparation.expectedFrame, gridFrame(display, preparation.grid), 0)) {
+    || !framesMatch(preparation.expectedFrame, gridFrame(geometryForSpace(display, space.uuid), preparation.grid), 0)) {
     throw new Error('native Outlook window, Space or display changed; replan required');
   }
   return window;
 }
 const complexRunners=new Set(['office_document','gtd_support','primary_helper','gtd_review','gtd_meeting','gtd_ai','fixed_adapter']);
+const optionalAxApps = new Set(['calendar', 'reminders', 'notes']);
 const identity=w=>({id:w.id,app:w.app,pid:w.pid,bundleId:w.bundleId,processFingerprint:w.processFingerprint});
 export const AX_UNAVAILABLE_EXIT = 76;
 export function axReferenceError(preparation) {
@@ -87,12 +88,35 @@ function optionalSpaceObservation(snapshot, workspace, role, window) {
   const space = snapshot.spaces.find(s => s.index === window.space);
   const display = snapshot.displays.find(d => d.index === space?.display);
   const departure = snapshot.spaces.find(s => s.display === space?.display && s.uuid !== space?.uuid);
-  if (!space || !display || !departure) return null;
+  if (!space || !display || !departure || space.ignoredDisplay) return null;
+  const visible = snapshot.spaces.filter(candidate => candidate.display === space.display && candidate.visible);
   return {type:'observe_space',workspaceId:workspace.workspaceId,role:role.role,
     window:identity(window),windows:[identity(window)],roles:[{workspaceId:workspace.workspaceId,role:role.role}],selection:role,
     spaceUuid:space.uuid,displayUuid:display.uuid,departureSpaceUuid:departure.uuid,
     returnSpaceUuid:snapshot.spaces.find(s=>s.focused)?.uuid,bestEffort:true,
+    ...(visible.length === 1 ? { returnDisplaySpaceUuid: visible[0].uuid } : {}),
     sideEffects:['focus_space','restore_focus'],phaseLimitMs:3000,budget:'confirmation',requiresReplan:true};
+}
+
+function isUnavailableOptionalWindow(window) {
+  return window.hasAxReference === false && window.frameVerified && window.frame.w > 0 && window.frame.h > 0
+    && !window.hidden && !window.minimized && !window.sticky && !window.nativeFullscreen;
+}
+
+export function optionalAxRecoveryWindows(preparations, snapshot) {
+  if (snapshot.completeness !== 'complete') return [];
+  const apps = new Map();
+  for (const preparation of preparations) {
+    if (preparation.type !== 'observe_space' || !preparation.bestEffort
+      || !optionalAxApps.has(preparation.selection.appKey)) continue;
+    const space = snapshot.spaces.find(item => item.uuid === preparation.spaceUuid && !item.ignoredDisplay);
+    const window = snapshot.windows.find(item => item.id === preparation.window.id);
+    if (space && window?.space === space.index && sameWindowIdentity(preparation.window, window)
+      && window.pid > 0 && window.processFingerprint && isUnavailableOptionalWindow(window)
+      && !selectRole(snapshot.windows, preparation.selection).eligible.length) apps.set(window.app, window);
+  }
+  return apps.size >= 2 && new Set([...apps.values()].map(window => window.pid)).size >= 2
+    ? [...apps.values()].map(identity) : [];
 }
 
 export function preparationsFor(snapshot,desired,{attemptedOptionalWindows=new Set(),runningApps=new Set(),displayBindings={},displayWillChange=false}={}) {
@@ -144,19 +168,25 @@ export function preparationsFor(snapshot,desired,{attemptedOptionalWindows=new S
         }
       }
     }
-    // Notes and Reminders can regain AX access when their Space receives focus.
-    // Observe the configured Space before pinning layout and final focus.
-    if ((role.appKey === 'reminders' || role.appKey === 'notes') && !role.required
+    // Calendar, Notes and Reminders can regain AX access when their Space receives focus.
+    if (optionalAxApps.has(role.appKey) && !role.required
       && !attemptedOptionalWindows.has(`${workspace.workspaceId}:${role.role}:observe_space`)
       && !selectRole(snapshot.windows, role).eligible.length) {
       const spaces = snapshot.spaces.filter(s => s.label === workspace.label && !s.ignoredDisplay);
-      if (spaces.length === 1 && !observations.some(p => p.spaceUuid === spaces[0].uuid)) {
-        const windows = snapshot.windows.filter(w => w.space === spaces[0].index && role.appNames.includes(w.app)
-          && (role.windowId == null || role.windowId === w.id) && w.hasAxReference === false
-          && w.frameVerified && w.frame.w > 0 && w.frame.h > 0 && !w.minimized && !w.sticky && !w.nativeFullscreen);
-        if (windows.length === 1) {
-          const observation = optionalSpaceObservation(snapshot, workspace, role, windows[0]);
-          if (observation?.returnSpaceUuid) preparations.push(observation);
+      if (spaces.length === 1) {
+        const candidates = snapshot.windows.filter(w => role.appNames.includes(w.app)
+          && (role.windowId == null || role.windowId === w.id) && isUnavailableOptionalWindow(w));
+        const inTarget = candidates.filter(w => w.space === spaces[0].index);
+        // After a display transition macOS can leave Calendar in a different
+        // managed Space on the same display. Observe only a unique window in
+        // that case. The normal planner owns any subsequent move.
+        const origin = candidates.length === 1 && role.appKey === 'calendar'
+          && snapshot.spaces.find(s => s.index === candidates[0].space && s.display === spaces[0].display
+            && !s.ignoredDisplay && desired.workspaces.some(item => item.label === s.label));
+        const observed = inTarget.length ? inTarget : origin ? candidates : [];
+        if (observed.length === 1) {
+          const observation = optionalSpaceObservation(snapshot, workspace, role, observed[0]);
+          if (observation?.returnSpaceUuid && !observations.some(p => p.spaceUuid === observation.spaceUuid)) preparations.push(observation);
         }
       }
     }
