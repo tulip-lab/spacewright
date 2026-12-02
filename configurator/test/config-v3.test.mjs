@@ -294,3 +294,30 @@ test('the same confirmed Sidecar can rotate and retain its own lane', () => {
   assert.equal(resolved.displayBindings.sidecar, 'IPAD');
   assert.throws(() => resolveV3(config, { machine: local, snapshot: snapshot([wide, { ...sidecar, uuid: 'OTHER' }]) }), /confirmation/);
 });
+
+test('v3 expands shared app minimums and reports only enabled unplaced roles by configuration', () => {
+  const config = starterV3();
+  const workspace = config.workspaces.coding;
+  config.apps.code.minimumWindowSize = { minWidth: 600, minHeight: 400 };
+  workspace.windows.disabled = { app: 'code', required: false };
+  workspace.windows.native = { app: 'code', required: false };
+  const layout = { type: 'canvas', regions: [
+    { role: 'editor', grid: '1:1:0:0:1:1', fit: { minimumFrom: 'code', minWidth: 640 } }
+  ] };
+  workspace.configurations.laptop.layout = layout;
+  workspace.configurations.laptop.runtime = { windows: [
+    { role: 'editor', app_key: 'code', required: true },
+    { role: 'native', app_key: 'code', required: false }
+  ] };
+  const warnings = validateV3(config).warnings.filter(message => message.includes('configurations.laptop'));
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /native/);
+  assert.match(warnings[0], /macbook.built_in, macbook.built_in_sidecar, other.default/);
+  workspace.configurations.laptop.nativeWindowRoles = ['native'];
+  const v2 = projectSetupToV2(config, 'macbook', 'built_in');
+  assert.deepEqual(v2.workspaces.coding.variants.solo.layout.regions[0].fit, { minWidth: 640, minHeight: 400 });
+  assert.equal(v2.apps.code.minimumWindowSize, undefined);
+  assert.ok(!validateV3(config).warnings.some(message => message.includes('configurations.laptop')));
+  layout.regions[0].fit.minimumFrom = 'missing';
+  assert.ok(validateV3(config).errors.some(message => message.includes('app without minimumWindowSize')));
+});

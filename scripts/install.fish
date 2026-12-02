@@ -15,6 +15,14 @@ if not string match -qr '^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$' -- "$pac
     exit 2
 end
 
+set -l source_commit
+if command -q git
+    set -l checkout_root (command git -C "$source_root" rev-parse --show-toplevel 2>/dev/null)
+    if test "$checkout_root" = "$source_root"; and command git -C "$source_root" diff --quiet HEAD --
+        set source_commit (command git -C "$source_root" rev-parse HEAD)
+    end
+end
+
 set -l prefix "$HOME/.local/share/spacewright"
 set -q _flag_prefix; and set prefix (string trim --right --chars=/ $_flag_prefix)
 
@@ -103,6 +111,12 @@ if test -e "$release_root"
         echo "spacewright install: refusing to reuse unrecognized release $release_root" >&2
         exit 1
     end
+    if test -n "$source_commit"
+        if not test -f "$release_root/SOURCE_COMMIT"; or test (string trim < "$release_root/SOURCE_COMMIT") != "$source_commit"
+            echo "spacewright install: $package_version already exists with different or unknown source; select a new immutable version" >&2
+            exit 1
+        end
+    end
 else
     set -l staging_root "$prefix/.staging-$fish_pid-$package_version"
     command rm -rf "$staging_root"
@@ -142,6 +156,9 @@ else
     # --version names the immutable installed artifact, so its reported version
     # must match the release directory even for local development builds.
     printf '%s\n' "$package_version" > "$staging_root/VERSION"
+    if test -n "$source_commit"
+        printf '%s\n' "$source_commit" > "$staging_root/SOURCE_COMMIT"
+    end
     if command -q swiftc
         command swiftc "$staging_root/helpers/spacewright-setup-info.swift" -o "$staging_root/bin/spacewright-setup-info"
         or begin

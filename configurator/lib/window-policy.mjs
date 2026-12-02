@@ -108,6 +108,12 @@ export function selectorResult(window, desired) {
   return { matches: reasons.length === 0, reasons };
 }
 
+export function isUntitledSupportWindow(workspace, role, window) {
+  return workspace.runner === 'gtd_support' && role.appKey === 'dia' && !role.required
+    && role.appNames.includes(window.app) && window.hasAxReference === true && window.frameVerified
+    && window.role === 'AXWindow' && window.subrole === 'AXStandardWindow' && !window.title.trim();
+}
+
 export function selectRole(windows, desired, { used = [], targetSpace = null } = {}) {
   const usedIds = new Set(used);
   const eligible = windows.filter((w) => w.hasAxReference !== false && selectorResult(w, desired).matches && !usedIds.has(w.id)).sort((a,b) => a.id-b.id);

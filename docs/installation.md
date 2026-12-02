@@ -38,7 +38,10 @@ delete an unrelated directory.
 
 The installer does not create, replace, or remove
 `~/.config/spacewright/config.json` or `config.v2.json`. Re-running it for the same version is
-idempotent. Installing a newer tagged checkout changes `current`; older release
+idempotent for the same source. Installations from clean Git checkouts record
+the source commit in `SOURCE_COMMIT`. The installer rejects reuse of that
+version directory for a different or unverified source. Installing a newer
+tagged checkout changes `current`; older release
 directories remain available for rollback.
 
 ## Verify

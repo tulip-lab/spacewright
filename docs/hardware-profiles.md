@@ -205,3 +205,18 @@ pinned plan. Newly discovered eligible windows are collected on the next mode ru
 Physical display profiles are refused while an ignored display is connected,
 because consumer profile scripts may reconfigure every display. Use `mode auto`
 and mode-free workspace commands to preserve the ignored display.
+
+`spacewright setup status` reports `activeSetup` from the last setup saved to
+machine state, `executionSetup` resolved from currently connected displays,
+and `generatedSetup` from the last compiled runtime. Auto and workspace
+shortcuts resolve the current confirmed topology. `spacewright config-status`
+checks the generated runtime against that topology.
+
+An app's `minimumWindowSize` can define common `minWidth` and `minHeight` in
+points. In a canvas, a region's `fit.minimumFrom` names the app whose defaults
+to use. The region can still override either dimension, declare a fallback
+grid, or group fallbacks. To keep an enabled optional window's native geometry,
+list its role in the workspace configuration's `nativeWindowRoles`. A role
+omitted from an explicit `runtime.windows` list is disabled for that
+configuration. `spacewright config-v3-check --json` reports unplaced enabled
+roles once per workspace configuration, with the setups that use it.

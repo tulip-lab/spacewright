@@ -38,21 +38,36 @@ export async function discoverGridGeometry(displays,spaces,{executable='yabai',d
   };
   const external=(await config(['external_bar'])).split(':');
   if(!['off','main','all'].includes(external[0]) || external.length!==3 || !external.slice(1).every(v=>Number.isFinite(Number(v))))throw new Error('invalid external bar geometry');
-  return Promise.all(displays.map(async display=>{
-    if(!display.id || display.gridGeometry)return display;
-    const matches=screens.filter(s=>s.uuid.toUpperCase()===display.uuid.toUpperCase());
-    if(matches.length!==1)throw new Error('display usable frame missing or ambiguous');
-    const active=spaces.find(s=>s.display===display.index && s['is-visible']) || spaces.find(s=>s.display===display.index);
-    if(!active)throw new Error('display has no active Space for grid geometry');
-    const values=await Promise.all(['top_padding','bottom_padding','left_padding','right_padding','window_gap'].map(key=>config(['--space',String(active.index),key])));
-    if(!values.every(v=>/^\d+$/.test(v)))throw new Error('invalid grid padding/gap');
-    const [top,bottom,left,right,gap]=values.map(Number), frame={...matches[0].frame};
-    // The native helper reserves the system menu bar. External bar padding is additional.
-    if(external[0]==='all' || external[0]==='main' && display.index===1) {
-      frame.y+=Number(external[1]);frame.h-=Number(external[1])+Number(external[2]);
+  const keys = ['top_padding', 'bottom_padding', 'left_padding', 'right_padding', 'window_gap'];
+  const settings = async args => {
+    const values = await Promise.all(keys.map(key => config([...args, key])));
+    if (!values.every(value => /^\d+$/.test(value))) throw new Error('invalid grid padding/gap');
+    const [top, bottom, left, right, gap] = values.map(Number);
+    return { padding: { top, bottom, left, right }, gap };
+  };
+  const defaults = await settings([]);
+  const spacesByUuid = Object.create(null);
+  // Bound simultaneous config queries even when many Spaces are attached.
+  const targets = spaces.filter(space => displays.some(display => display.index === space.display && display.id && !display.gridGeometry));
+  for (let start = 0; start < targets.length; start += 4) {
+    const batch = targets.slice(start, start + 4);
+    const values = await Promise.all(batch.map(space => settings(['--space', String(space.index)])));
+    for (const [index, space] of batch.entries()) {
+      if (space.uuid) spacesByUuid[space.uuid] = values[index];
     }
-    return {...display,gridGeometry:{frame,padding:{top,bottom,left,right},gap}};
-  }));
+  }
+  return displays.map(display => {
+    if (!display.id || display.gridGeometry) return display;
+    const matches = screens.filter(screen => screen.uuid.toUpperCase() === display.uuid.toUpperCase());
+    if (matches.length !== 1) throw new Error('display usable frame missing or ambiguous');
+    const frame = { ...matches[0].frame };
+    // The native helper reserves the system menu bar. External bar padding is additional.
+    if (external[0] === 'all' || external[0] === 'main' && display.index === 1) {
+      frame.y += Number(external[1]);
+      frame.h -= Number(external[1]) + Number(external[2]);
+    }
+    return { ...display, gridGeometry: { frame, ...defaults, spaces: spacesByUuid } };
+  });
 }
 export function applyNativeWindowFrames(windows,frames) {
   if(frames===null)return {windows,missing:[]}; // fixture provider without native IDs

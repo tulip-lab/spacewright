@@ -11,17 +11,17 @@ import { buildExecutionPlan, captureWorkspace, compareState, layoutIssues, rebin
 import { compileV2, validateV2 } from './lib/config-v2.mjs';
 import { describeDisplays, resolveV3, topologyKey, validateV3, resolveModeTransition } from './lib/config-v3.mjs';
 import { restoreWindow, sameWindowIdentity,recoveryCandidates } from './lib/recovery.mjs';
-import { stableRead } from './lib/config-store.mjs';
+import { buildIdentity, hash, stableRead } from './lib/config-store.mjs';
 import { discoverState } from './lib/discovery.mjs';
 import { acquireExecution, runBounded, sleep, assertExecutionAllowed } from './lib/execution-coordinator.mjs';
 import { durableJson, operationRecords, journalMutation } from './lib/operation-journal.mjs';
 import { consumeBudget } from './lib/execution-budget.mjs';
 import { detectMacHardware } from './lib/hardware-detection.mjs';
 import { planDesktop } from './lib/live-plan.mjs';
-import { assertReplanSelections, assertWindowCensus, WINDOWS_CHANGED, WINDOWS_CHANGED_EXIT } from './lib/window-policy.mjs';
+import { assertReplanSelections, WINDOWS_CHANGED, WINDOWS_CHANGED_EXIT } from './lib/window-policy.mjs';
 import { assertWorkspaceSpaceContinuity } from './lib/finalization-policy.mjs';
 import { recoverYabai, recoveryPreview } from './lib/yabai-recovery.mjs';
-import { AX_UNAVAILABLE_EXIT } from './lib/adapter-preparation.mjs';
+import { AX_UNAVAILABLE_EXIT, optionalAxRecoveryWindows } from './lib/adapter-preparation.mjs';
 
 const execFileAsync = promisify(execFile);
 const command = process.argv[2] || 'help';
@@ -103,7 +103,8 @@ async function livePlan(target = parseTarget(), frozen = null, snapshot = null) 
     ? { ...target, mode: value.config.modes[value.portableConfig.hardwareProfiles[value.resolution.hardwareProfileId].setups[value.resolution.setupId].compatibilityMode] ? value.portableConfig.hardwareProfiles[value.resolution.hardwareProfileId].setups[value.resolution.setupId].compatibilityMode : null }
     : target;
   const displayProfile = flags['mode-transition'] && !value.displayPrepared ? await transitionProfile(target.mode) : null;
-  const planning = await planDesktop({ ...value, target: normalizedTarget, stateRoot, displayProfile, signal: cancellation.signal });
+  const allowOptionalAxRecovery = Boolean(value.resolution && flags['expected-topology'] && !flags['no-reconcile']);
+  const planning = await planDesktop({ ...value, target: normalizedTarget, stateRoot, displayProfile, allowOptionalAxRecovery, signal: cancellation.signal });
   return { ...value, ...planning };
 }
 
@@ -135,6 +136,10 @@ function printPlan(plan, comparison) {
   console.log(`status=${plan.executable ? 'executable' : 'blocked'} ${summarizeComparison(comparison)}`);
   for (const blocker of plan.blockers) console.log(`BLOCK   ${blocker.code} ${blocker.workspaceId || ''} ${blocker.role || ''}`.trimEnd());
   for (const warning of plan.warnings) console.log(`WARN    ${warning.code} ${warning.workspaceId || ''} ${warning.role || warning.roles?.join(' / ') || ''}`.trimEnd());
+  if (plan.optionalAxRecovery) {
+    const apps = plan.optionalAxRecovery.windows.map(window => window.app).join(', ');
+    console.log(`RECOVER one guarded yabai restart if window references remain unavailable after observation: ${apps}`);
+  }
   if (!plan.actions.length) console.log('OK      no changes required');
   for (const [index, action] of plan.actions.entries()) {
     const subject = action.workspaceId
@@ -242,14 +247,13 @@ async function assertExecutionContext(initial,effects = []) {
   await assertSavedConfiguration(initial);
   const snapshot = await discover(initial.machine);
   assertLayoutContext(initial, snapshot, effects);
-  if(initial.plan.scope==='mode')assertWindowCensus(initial.plan.preconditions.windows,snapshot.windows,initial.plan.selectedWindows);
   const spaceLabelHints=Object.fromEntries(initial.plan.workspaces.filter(w=>w.targetSpace?.uuid).map(w=>[w.label,w.targetSpace.uuid]));
   const comparison = compareState(snapshot, initial.desired, initial.machine, {spaceLabelHints, displayPrepared: initial.displayPrepared});
   const currentPlan = buildExecutionPlan(snapshot, initial.desired, comparison);
-  if(!currentPlan.executable)throw new Error(`execution preconditions changed: ${currentPlan.blockers.map(d=>d.code).join(', ')}; replan required`);
   if (!sameSelection(currentPlan, initial.plan)) {
     throw Object.assign(new Error('planned windows or ownership changed; replan required'), { code: WINDOWS_CHANGED });
   }
+  if(!currentPlan.executable)throw new Error(`execution preconditions changed: ${currentPlan.blockers.map(d=>d.code).join(', ')}; replan required`);
 }
 
 function sameSelection(a, b) {
@@ -370,7 +374,7 @@ async function assertNoPendingServiceRecovery() {
   }
 }
 
-async function repairYabai(runId, machine, { resume, expectedSnapshot, beforeCommand = async () => {} } = {}) {
+async function repairYabai(runId, machine, { resume, expectedSnapshot, shouldRestart, beforeCommand = async () => {} } = {}) {
   const checkpointFile = serviceCheckpointFile(resume || runId);
   const saved = resume ? await readJson(checkpointFile, null) : null;
   if (resume && !saved) throw new Error('yabai recovery checkpoint not found');
@@ -382,7 +386,7 @@ async function repairYabai(runId, machine, { resume, expectedSnapshot, beforeCom
   };
   try {
     const result = await recoverYabai({
-      discover:() => discover(machine), check, resume:saved, expectedSnapshot,
+      discover:() => discover(machine), check, resume:saved, expectedSnapshot, shouldRestart,
       query:async args => { const result = await run(args); if(result.code) throw new Error(result.stderr || 'yabai settings query failed'); return result.stdout; },
       mutate:async (args, intent, verify) => {
         await check();
@@ -391,7 +395,7 @@ async function repairYabai(runId, machine, { resume, expectedSnapshot, beforeCom
       persist:value => atomicWrite(checkpointFile,value),
       consume:kind => consumeBudget(stateRoot,kind,{env:executionLease.env})
     });
-    return { status:'completed', checkpointId:resume || runId, checkpoint:checkpointFile, ...result };
+    return result && { status:'completed', checkpointId:resume || runId, checkpoint:checkpointFile, ...result };
   } catch (error) {
     if (existsSync(checkpointFile)) error.message += ` Recovery checkpoint: ${checkpointFile}; after resolving the cause, run spacewright repair-yabai --resume=${resume || runId}.`;
     throw error;
@@ -400,9 +404,10 @@ async function repairYabai(runId, machine, { resume, expectedSnapshot, beforeCom
 
 async function applyPlan(target) {
   const runId = `${Date.now()}-${randomBytes(4).toString('hex')}`;
+  const build = await buildIdentity(packageRoot);
   const releaseLock = await acquireLock(runId);
   const journalFile = join(stateRoot,'runs',`${runId}.json`);
-  let journal = {formatVersion:2,runId,status:'preflight',phase:'preflight',createdAt:new Date().toISOString(),target,steps:[],logs:[],effects:[],exitCode:0};
+  let journal = {formatVersion:2,runId,...build,status:'preflight',phase:'preflight',createdAt:new Date().toISOString(),target,steps:[],logs:[],effects:[],exitCode:0};
   try {
     await assertNoPendingServiceRecovery();
     await executionLease.trackJournal(journalFile);
@@ -411,6 +416,8 @@ async function applyPlan(target) {
     let initial = await livePlan(target);
     assertNotCancelled();
     journal.plan=initial.plan;
+    journal.configSourceSha256 = hash(initial.source);
+    journal.setupId = initial.resolution?.setupId || null;
     journal.before=initial.snapshot;
     journal.comparison=initial.comparison;
     await atomicWrite(journalFile,journal);
@@ -424,7 +431,10 @@ async function applyPlan(target) {
     const refreshWindows = ['mode', 'workspace'].includes(target.kind) && Boolean(flags['expected-topology'])
       && !expected.planId && !expected.configDigest && !expected.snapshotId && !flags['no-reconcile']
       && initial.plan.recovery.automaticAttempts > 0;
-    if (refreshWindows) initial.contextSnapshot = initial.snapshot;
+    if (refreshWindows) {
+      initial.contextSnapshot = initial.snapshot;
+      initial.sandboxWindowIds = new Set(initial.plan.selectedWindows.filter(window => window.workspaceId === '__sandbox').map(window => window.id));
+    }
     if ((expected.planId && expected.planId !== initial.plan.planId)
       || (expected.configDigest && expected.configDigest !== initial.plan.configDigest)
       || (!expected.planId && expected.snapshotId && expected.snapshotId !== initial.snapshot.snapshotId)) {
@@ -441,6 +451,9 @@ async function applyPlan(target) {
     journal = {
       formatVersion: 2,
       runId,
+      ...build,
+      configSourceSha256: journal.configSourceSha256,
+      setupId: journal.setupId,
       status: 'preflight',
       phase: 'preflight',
       createdAt: new Date().toISOString(),
@@ -459,14 +472,18 @@ async function applyPlan(target) {
     await executionLease.trackJournal(journalFile);
     await atomicWrite(journalFile, journal);
     let automaticReplanUsed = false;
-    const preflight = await livePlan(target);
+    const preflight = await livePlan(target, refreshWindows ? initial : null);
     assertNotCancelled();
     if (preflight.plan.configDigest !== initial.plan.configDigest || preflight.plan.preconditionDigest !== initial.plan.preconditionDigest || preflight.plan.planId !== initial.plan.planId) {
       if (refreshWindows && preflight.plan.configDigest === initial.plan.configDigest) {
-        await consumeBudget(stateRoot, 'reconciliation', { env: executionLease.env });
         const next = await sampleReplan(target, initial, journal.effects, { allowPreparation: true });
-        automaticReplanUsed = true;
-        journal.planRelations = [{ phase: 'preflight_replan', fromPlanId: initial.plan.planId, toPlanId: next.plan.planId }];
+        // A transient census that returns to the pinned plan did not use the
+        // one replacement allowed for the run.
+        if (next.plan.planId !== initial.plan.planId) {
+          await consumeBudget(stateRoot, 'reconciliation', { env: executionLease.env });
+          automaticReplanUsed = true;
+          journal.planRelations = [{ phase: 'preflight_replan', fromPlanId: initial.plan.planId, toPlanId: next.plan.planId }];
+        }
         initial = next;
         journal.plan = next.plan;
         journal.layoutBefore = next.snapshot;
@@ -506,23 +523,52 @@ async function applyPlan(target) {
     }
     let serviceRecovered = false;
     for(let phase=0;initial.plan.preparations.length;phase++) {
+      journal.phase = 'preparation';
       if(phase>=4)throw new Error('adapter preparation did not satisfy layout prerequisites');
       journal.preparationPlan ||= initial.plan;
       (journal.preparationPlans ||= []).push(initial.plan);
-      const observing=initial.plan.preparations.some(p=>p.type==='observe_space');
+      const { preparations, optionalAxRecovery } = initial.plan;
+      const observing=preparations.some(p=>p.type==='observe_space');
       journal.exitCode=await runCommand(['prepare-adapters'],journal,journalFile,{type:'preparation',action:'prepare_adapters',planId:initial.plan.planId});
       assertNotCancelled();
       let recovery = null;
-      if (observing && journal.exitCode === AX_UNAVAILABLE_EXIT && !serviceRecovered) {
+      const requiredRecovery = observing && journal.exitCode === AX_UNAVAILABLE_EXIT;
+      let observed = null;
+      let optionalWindows = [];
+      if (!serviceRecovered && journal.exitCode === 0 && optionalAxRecovery) {
+        observed = await discover(initial.machine);
+        assertExpectedTopology(observed, initial.machine);
+        optionalWindows = optionalAxRecoveryWindows(preparations, observed);
+        if (optionalWindows.length) {
+          try {
+            recoveryPreview(observed);
+          } catch (error) {
+            journal.serviceRecovery = { status: 'skipped', reason: error.message, windows: optionalWindows };
+            optionalWindows = [];
+          }
+        }
+      }
+      if (!serviceRecovered && (requiredRecovery || optionalWindows.length)) {
         await assertSavedConfiguration(initial);
-        if (!initial.plan.preparations.some(p=>p.type==='observe_space' && p.fallback?.type==='restart_yabai')) throw new Error('service recovery was not declared in the plan');
-        process.stderr.write('==> Recover yabai window references (one service restart)\n');
+        if (requiredRecovery && !preparations.some(p=>p.type==='observe_space' && p.fallback?.type==='restart_yabai')) throw new Error('service recovery was not declared in the plan');
+        process.stderr.write('==> Recover yabai window references (at most one service restart)\n');
         journal.serviceRecovery = {checkpointId:runId,checkpoint:serviceCheckpointFile(runId),status:'running'};
+        if (optionalWindows.length) journal.serviceRecovery.windows = optionalWindows;
         await atomicWrite(journalFile,journal);
-        recovery = await repairYabai(runId,initial.machine,{expectedSnapshot:initial.snapshot,beforeCommand:()=>assertSavedConfiguration(initial)});
-        serviceRecovered = true; journal.serviceRecovery.status = 'completed'; journal.exitCode = 0;
-        journal.operations = await operationRecords(stateRoot,runId);
-        journal.effects = [...journal.effects,...journal.operations.filter(r=>r.id && !journal.effects.some(e=>e.id===r.id))];
+        recovery = await repairYabai(runId, initial.machine, {
+          expectedSnapshot: observed || initial.snapshot,
+          shouldRestart: requiredRecovery ? undefined : snapshot => optionalAxRecoveryWindows(preparations, snapshot).length >= 2,
+          beforeCommand: () => assertSavedConfiguration(initial)
+        });
+        observed = null;
+        if (recovery) {
+          serviceRecovered = true; journal.serviceRecovery.status = 'completed'; journal.exitCode = 0;
+          journal.operations = await operationRecords(stateRoot,runId);
+          journal.effects = [...journal.effects,...journal.operations.filter(r=>r.id && !journal.effects.some(e=>e.id===r.id))];
+        } else {
+          journal.serviceRecovery.status = 'skipped';
+          journal.serviceRecovery.reason = 'optional window references no longer qualify for service recovery';
+        }
       }
       if(journal.exitCode!==0) {
         const detail = journal.exitCode === AX_UNAVAILABLE_EXIT
@@ -531,9 +577,9 @@ async function applyPlan(target) {
         throw Object.assign(new Error(`${detail}; layout was not attempted`),{code:journal.exitCode===124?'SPACEWRIGHT_TIMEOUT':journal.exitCode===130?'SPACEWRIGHT_CANCELLED':undefined});
       }
       initial.attemptedOptionalWindows ||= new Set();
-      for(const preparation of initial.plan.preparations.filter(p=>p.bestEffort)) initial.attemptedOptionalWindows.add(`${preparation.workspaceId}:${preparation.role}:${preparation.type}`);
+      for(const preparation of preparations.filter(p=>p.bestEffort)) initial.attemptedOptionalWindows.add(`${preparation.workspaceId}:${preparation.role}:${preparation.type}`);
       await assertSavedConfiguration(initial);
-      const next=await livePlan(target,initial);
+      const next=await livePlan(target,initial,observed);
       if(!next.plan.executable)throw new Error(next.plan.blockers.map(blocker=>blocker.message || blocker.code).join('; '));
       if(!recovery && next.plan.preparations.some(p=>!p.bestEffort)
         && (!observing || next.plan.preparations.some(p=>p.type==='observe_space' && !p.bestEffort)))
@@ -543,8 +589,10 @@ async function applyPlan(target) {
       await atomicWrite(journal.envelopeFile,{plan:next.plan,desired:next.desired,machine:next.machine});
       await atomicWrite(journalFile,journal);
     }
+    journal.phase = 'layout';
     journal.exitCode = await runLayout(initial, journal, journalFile, 0, refreshWindows && !automaticReplanUsed);
     assertNotCancelled();
+    if (journal.exitCode === 0) journal.phase = 'verification';
     let verification = await livePlan(target, initial);
     assertNotCancelled();
     journal.after = verification.snapshot;
@@ -563,6 +611,7 @@ async function applyPlan(target) {
       (journal.planRelations ||= []).push({phase:'reconciliation',fromPlanId:initial.plan.planId,toPlanId:next.plan.planId});
       await atomicWrite(journal.envelopeFile, { plan: next.plan, desired: next.desired, machine: next.machine });
       await atomicWrite(journalFile, journal);
+      journal.phase = 'reconciliation';
       journal.exitCode = await runLayout(next, journal, journalFile, 1, false);
       initial = next;
       verification = await livePlan(target, initial);

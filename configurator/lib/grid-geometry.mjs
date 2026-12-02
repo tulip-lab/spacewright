@@ -1,6 +1,13 @@
 // yabai's grid first constrains display bounds, then applies view padding and
 // edge-dependent gaps before dividing cells (window_manager_apply_grid).
 // https://github.com/koekeishiya/yabai/blob/master/src/window_manager.c
+export function geometryForSpace(display, spaceUuid) {
+  const geometry = display?.gridGeometry;
+  if (!geometry?.spaces) return display;
+  const { spaces, ...defaults } = geometry;
+  return { ...display, gridGeometry: { ...defaults, ...(Object.hasOwn(spaces, spaceUuid) ? spaces[spaceUuid] : null) } };
+}
+
 export function gridFrame(display, value) {
   const p = String(value || '').split(':').map(Number);
   if(p.length!==6 || !p.every(Number.isFinite))return null;

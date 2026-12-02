@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { starterConfig, compileV2, validateV2, remapTallLayout } from '../lib/config-v2.mjs';
 import { starterV3,validateV3 } from '../lib/config-v3.mjs';
 import { normalizeSnapshot, buildDesiredState, compareState, buildExecutionPlan,geometryMatches } from '../lib/state-engine.mjs';
-import { gridFrame } from '../lib/grid-geometry.mjs';
+import { geometryForSpace, gridFrame } from '../lib/grid-geometry.mjs';
 import { discoverGridGeometry,applyNativeWindowFrames,discoverState } from '../lib/discovery.mjs';
 import { executePinnedWorkspace,executePinnedCleanup,executePinnedOrder,validatePlanObjects } from '../lib/pinned-executor.mjs';
 import { journalMutation,operationRecords } from '../lib/operation-journal.mjs';
@@ -167,14 +167,17 @@ test('native bounds replace stale yabai frames only for an exact unique ID and o
   assert.equal(geometryMatches(unmapped.windows[0],{frame:{x:0,y:0,w:1620,h:2025}},{grid:'1:1:0:0:1:1'}).comparable,false);
   assert.deepEqual(applyNativeWindowFrames([stale],null).windows,[stale]);
 });
-test('native grid discovery resolves the exact UUID and active Space and rejects failed padding queries',async()=>{
-  const displays=[{id:1,index:1,uuid:'D',frame:{x:0,y:0,w:1620,h:2025}}],spaces=[{index:4,display:1,'is-visible':true}];
+test('native grid discovery keys padding by target Space UUID independently of focus',async()=>{
+  const displays=[{id:1,index:1,uuid:'D',frame:{x:0,y:0,w:1620,h:2025}}],spaces=[{index:4,uuid:'A',display:1,'is-visible':true},{index:5,uuid:'B',display:1,'is-visible':false}];
   const calls=[];
-  const run=async(exe,args)=>{calls.push([exe,args]);return {code:0,stdout:args[0]==='-m'?(args.at(-1)==='external_bar'?'off:0:0':'4'):JSON.stringify({displays:[{uuid:'D',frame:{x:0,y:31,w:1620,h:1994}}],windows:[]})};};
+  const run=async(exe,args)=>{calls.push([exe,args]);return {code:0,stdout:args[0]==='-m'?(args.at(-1)==='external_bar'?'off:0:0':args[3]==='5'&&args.at(-1)==='top_padding'?'35':'4'):JSON.stringify({displays:[{uuid:'D',frame:{x:0,y:31,w:1620,h:1994}}],windows:[]})};};
   const result=await discoverGridGeometry(displays,spaces,{executable:'fixture-yabai',deadline:Date.now()+5000,run});
   assert.equal(gridFrame(result[0],'100:3:0:0:2:49').h,971.18);
-  assert.equal(calls.filter(([,a])=>a.includes('--space')).length,5);
-  assert.ok(calls.filter(([,a])=>a.includes('--space')).every(([,a])=>a[3]==='4'));
+  assert.equal(calls.filter(([,args])=>args.includes('--space')).length,10);
+  const targetFrame = gridFrame(geometryForSpace(result[0], 'B'), '100:3:0:0:2:49');
+  assert.equal(targetFrame.y, 66);
+  const after = await discoverGridGeometry(displays, spaces.map(space => ({ ...space, 'is-visible': space.uuid === 'B' })), { executable: 'fixture-yabai', run });
+  assert.deepEqual(gridFrame(geometryForSpace(after[0], 'B'), '100:3:0:0:2:49'), targetFrame);
   await assert.rejects(discoverGridGeometry(displays,spaces,{executable:'fixture-yabai',deadline:Date.now()+5000,run:async(exe,args)=>args.at(-1)==='window_gap'?{code:1,stderr:'query unavailable'}:run(exe,args)}),/grid configuration query failed/);
   await assert.rejects(discoverGridGeometry(displays,spaces,{deadline:Date.now()+5000,run:async()=>({code:0,stdout:'[]'})}),/native display geometry is invalid/);
 });
@@ -424,7 +427,7 @@ test('mode ordering resolves both UUIDs after renumbering and does not collect a
   const dependencies={discover:async()=>normalizeSnapshot(value,machine),mutate:async(args,intent,verify)=>{commands.push(args);value.spaces[0].index=1;value.spaces[1].index=2;value.windows[0].space=1;value.windows[1].space=2;assert.ok(verify(normalizeSnapshot(value,machine)));}};
   await executePinnedOrder(plan,dependencies);assert.deepEqual(commands,[['-m','space','1','--move','2']]);
   value.windows.push({...value.windows[0],id:99,app:'New'});
-  await assert.rejects(executePinnedOrder(plan,dependencies),/census/);assert.equal(commands.length,1);
+  await executePinnedOrder(plan,dependencies);assert.equal(commands.length,1);
 });
 test('Hermes postprocessing uses final ownership and custom labels in the same geometry policy',()=>{
   const config=starterConfig();config.apps.hermes={name:'Hermes',match:{appNames:['Hermes']}};config.workspaces.coding.windows.editor.app='hermes';
@@ -752,29 +755,33 @@ test('AX departure cannot reuse a stale snapshot to revisit a replaced window',a
 });
 
 
-for(const fault of ['new-window','closed-window','reused-id','reused-process','duplicate-window'])test(`global census rejects ${fault} before pinned mutation and names the changed objects`,async()=>{
-  const value=raw();
-  value.windows.push({...value.windows[0],id:11,pid:101,app:'Unrelated',processFingerprint:'old-process','is-minimized':true});
-  const {plan}=make(value,starterConfig(),{kind:'mode',id:'solo',mode:'solo'});
-  assert.ok(!plan.selectedWindows.some(w=>w.id===11));
-  const live=normalizeSnapshot(value,machine);
-  if(fault==='new-window')live.windows.push({...live.windows[1],id:12});
-  if(fault==='duplicate-window')live.windows.push({...live.windows[1]});
-  if(fault==='closed-window')live.windows.pop();
-  if(fault==='reused-id')live.windows[1].pid++;
-  if(fault==='reused-process')live.windows[1].processFingerprint='new-process';
-  let issued=0;
-  await assert.rejects(executePinnedWorkspace(plan,'coding',{discover:async()=>live,mutate:async()=>{issued++;}}),error=>{
-    assert.match(error.message,/global object census changed/);
-    assert.match(error.message,/earlier actions may already have completed.*rerun the same command/);
-    const kind=fault==='new-window'?'added':fault==='closed-window'?'removed':fault==='duplicate-window'?'duplicates':'changed';
-    assert.deepEqual(error.censusChanges[kind].map(w=>w.id),[fault==='new-window'?12:11]);
-    assert.equal(error.message.includes('title'),false);
-    return true;
+test('pinned layout tolerates unrelated window churn and rejects reused or duplicate target IDs', async () => {
+  const value = raw();
+  value.windows[0].frame.w = 500;
+  const { plan } = make(value, starterConfig(), { kind: 'mode', id: 'solo', mode: 'solo' });
+  value.windows.push({ ...value.windows[0], id: 11, pid: 101, app: 'Unrelated', 'is-minimized': true });
+  const discover = async () => normalizeSnapshot(value, machine);
+  let issued = 0;
+  await executePinnedWorkspace(plan, 'coding', {
+    discover,
+    mutate: async (args, intent, verify) => {
+      issued++;
+      value.windows = [value.windows[0]];
+      value.windows[0].frame = gridFrame(value.displays[0], args[4]);
+      assert.equal(verify(await discover()), true);
+    }
   });
-  assert.equal(issued,0);
+  assert.equal(issued, 1);
+  for (const fault of ['pid', 'processFingerprint', 'duplicate']) {
+    const live = await discover();
+    if (fault === 'duplicate') live.windows.push({ ...live.windows[0] });
+    else if (fault === 'pid') live.windows[0].pid++;
+    else live.windows[0].processFingerprint = 'reused-process';
+    await assert.rejects(executePinnedWorkspace(plan, 'coding', {
+      discover: async () => live, mutate: async () => assert.fail('unexpected mutation')
+    }), /fixed object precondition changed/);
+  }
 });
-
 
 test('an inactive later workspace cannot steal AX recovery from the active shared-app owner',()=>{
   const value=raw();value.windows.push({...value.windows[0],id:11,'has-ax-reference':false,'can-move':false});
@@ -818,4 +825,28 @@ test('large auto resizes focus a hidden Space once for all its windows', async (
     }
   });
   assert.deepEqual(changes, ['resize_focus', 'resize_window', 'resize_window', 'resize_window', 'resize_focus_restore']);
+});
+
+
+test('optional Calendar can be observed in a different managed Space on the same display', () => {
+  const value = raw();
+  value.displays.push({ index: 2, uuid: 'IPAD', frame: { x: 1000, y: 0, w: 900, h: 700 } });
+  Object.assign(value.spaces[0], { 'has-focus': true });
+  value.spaces.push(
+    { index: 4, uuid: 'CONTROL', display: 2, label: 'control', type: 'float', 'is-visible': false },
+    { index: 5, uuid: 'CALENDAR', display: 2, label: 'calendar', type: 'float', 'is-visible': true }
+  );
+  value.windows.push({ ...value.windows[0], id: 20, app: 'Calendar', title: '', space: 4, display: 2,
+    'has-ax-reference': false, 'can-move': false, 'can-resize': false });
+  const role = { role: 'calendar', appKey: 'calendar', appNames: ['Calendar'], required: false, selector: { movable: true } };
+  const desired = { workspaces: [
+    { workspaceId: 'control', label: 'control', windows: [] },
+    { workspaceId: 'calendar', label: 'calendar', windows: [role] }
+  ] };
+  const [observation] = preparationsFor(normalizeSnapshot(value, machine), desired);
+  assert.equal(observation.spaceUuid, 'CONTROL');
+  assert.equal(observation.returnDisplaySpaceUuid, 'CALENDAR');
+  assert.equal(observation.returnSpaceUuid, 'S');
+  value.windows.push({ ...value.windows.at(-1), id: 21 });
+  assert.deepEqual(preparationsFor(normalizeSnapshot(value, machine), desired), []);
 });

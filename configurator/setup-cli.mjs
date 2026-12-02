@@ -131,6 +131,12 @@ try {
     const bindingStatus = confirmedSetup && value.selectedHardware.id
       ? setupBindingStatus(value.config, value.selectedHardware.id, confirmedSetup, value.snapshot, value.machine, value.displayBindings)
       : { ready: false, missingRoles: [] };
+    let generated;
+    try { generated = JSON.parse(await readFile(runtimeFile, 'utf8')); }
+    catch (error) {
+      if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error;
+    }
+    const ready = Boolean(value.machine.hardwareProfileConfirmed && confirmedSetup && value.setupCandidates.includes(confirmedSetup) && bindingStatus.ready);
     const status = {
       mutates: false,
       hardware: value.hardware,
@@ -140,6 +146,8 @@ try {
       setupCandidates: value.setupCandidates,
       confirmedSetup,
       activeSetup: value.machine.activeSetup || null,
+      executionSetup: ready ? confirmedSetup : null,
+      generatedSetup: generated?.active_setup || null,
       hardwareProfileName: value.config.hardwareProfiles[value.selectedHardware.id]?.name || value.hardware.productName,
       setupName: setup?.name || null,
       displayBindings: value.displayBindings,
@@ -147,7 +155,7 @@ try {
       workspaceConfigurations: setup?.workspaceConfigurations || {},
       bindingStatus,
       workspaceDisplayRoles: setup?.lanes.map(lane => lane.role) || [],
-      ready: Boolean(value.machine.hardwareProfileConfirmed && confirmedSetup && value.setupCandidates.includes(confirmedSetup) && bindingStatus.ready)
+      ready
     };
     if (command !== 'show') print(status);
     else {

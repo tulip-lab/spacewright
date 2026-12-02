@@ -5,6 +5,12 @@ import { CONFIG_COMPILER_VERSION, compileV2 } from './config-v2.mjs';
 import { compileV3 } from './config-v3.mjs';
 import { isDeepStrictEqual } from 'node:util';
 export const hash = (value) => createHash('sha256').update(typeof value === 'string' ? value : JSON.stringify(value)).digest('hex');
+export async function buildIdentity(packageRoot) {
+  const read = async name => (await readFile(join(packageRoot, name), 'utf8').catch(() => '')).trim() || null;
+  const [packageVersion, sourceCommit] = await Promise.all([read('VERSION'), read('SOURCE_COMMIT')]);
+  return { packageVersion, sourceCommit };
+}
+
 export function generationDocument(config, resolution, source = `${JSON.stringify(config, null, 2)}\n`) {
   if(!isDeepStrictEqual(JSON.parse(source),config))throw new Error('source bytes no longer match the configuration being compiled');
   const runtime = config.version === 3 ? compileV3(config, resolution) : compileV2(config);
