@@ -280,6 +280,10 @@ switch "$command_name"
         end
         set -l workspace_id $argv[1]
         set -l mode $argv[2]
+        if set -q SPACEWRIGHT_EXECUTION_ENVELOPE; and not contains -- --dry-run $argv
+            command node "$package_root/configurator/execution-cli.mjs" pinned-focus "$workspace_id"
+            exit $status
+        end
         set -l label
         if test -r "$SPACEWRIGHT_CONFIG_ROOT/config.v3.json"
             set -l effective (spacewright_config_effective | string collect)

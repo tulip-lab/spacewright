@@ -5,7 +5,7 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { acquireExecution, runBounded, verifyLease, processIdentity,assertExecutionAllowed } from './lib/execution-coordinator.mjs';
 import { discoverFocusState, discoverState } from './lib/discovery.mjs';
-import { executePinnedWorkspace, executePinnedCleanup, executePinnedOrder, confirmPendingMutation } from './lib/pinned-executor.mjs';
+import { executePinnedWorkspace, executePinnedCleanup, executePinnedOrder, executePinnedFocus, confirmPendingMutation } from './lib/pinned-executor.mjs';
 import { durableJson, journalMutation, operationRoot } from './lib/operation-journal.mjs';
 import { readJson } from './lib/execution-coordinator.mjs';
 import { consumeBudget } from './lib/execution-budget.mjs';
@@ -35,7 +35,7 @@ try {
         onChild: lease.trackChild, onOutput: (stream, value) => process[stream].write(value) });
       process.exitCode = result.code;
     } finally { await lease.release(); }
-  } else if (['pinned-workspace','pinned-cleanup','pinned-finalize','pinned-postprocess','prepare-operation'].includes(action)) {
+  } else if (['pinned-workspace','pinned-cleanup','pinned-finalize','pinned-postprocess','pinned-focus','prepare-operation'].includes(action)) {
     await assertExecutionAllowed(stateRoot);
     const envelope = JSON.parse(await readFile(process.env.SPACEWRIGHT_EXECUTION_ENVELOPE,'utf8'));
     const lease = await acquireExecution(stateRoot);
@@ -49,18 +49,19 @@ try {
     const discoverFocus=()=>discoverFocusState(envelope.machine,{deadline,signal:abort.signal});
     const mutate=async(arguments_,intent,verify)=>{
       await assertExecutionAllowed(stateRoot);
-      const confirmsFocus = ['resize_focus','resize_focus_restore','preparation_focus_departure','preparation_focus_restore'].includes(intent.type);
+      const confirmsSpace = ['workspace_focus', 'resize_focus', 'resize_focus_restore',
+        'preparation_focus_departure', 'preparation_focus_restore', 'remove_empty_space'].includes(intent.type);
       const result=await journalMutation({stateRoot,runId:operationRunId,intent:{...intent,arguments:arguments_,attempted:true},
         run:()=>runBounded('yabai',arguments_,{deadline:Math.min(deadline,Date.now()+3000),signal:abort.signal,onChild:lease.trackChild}),
-        verify:async()=>confirmsFocus || intent.type === 'resize_window'
-          ? confirmPendingMutation(verify,confirmsFocus ? discoverFocus : discover,{check:()=>assertExecutionAllowed(stateRoot),poll:()=>consumeBudget(stateRoot,'confirmation')})
+        verify:async()=>confirmsSpace || intent.type === 'resize_window'
+          ? confirmPendingMutation(verify,confirmsSpace ? discoverFocus : discover,{check:()=>assertExecutionAllowed(stateRoot),poll:()=>consumeBudget(stateRoot,'confirmation')})
           : verify(await discover())});
       process.stderr.write(`[MUTATION] ${JSON.stringify({...intent,attempted:true,status:'verified_success'})}\n`);
       return result;
     };
-    const dependencies={discover,mutate,retryResize:()=>consumeBudget(stateRoot,'commandRetry'),createdSpaces,registerCreated:spaces=>durableJson(createdFile,spaces)};
+    const dependencies={discover,discoverFocus,mutate,retryResize:()=>consumeBudget(stateRoot,'commandRetry'),createdSpaces,registerCreated:spaces=>durableJson(createdFile,spaces)};
     if(action==='prepare-operation') {
-      const preparation=envelope.plan.preparations[Number(executable)];
+      let preparation=envelope.plan.preparations[Number(executable)];
       if(!preparation)throw new Error('adapter preparation outside plan');
       await consumeBudget(stateRoot,preparation.budget);
       const phaseDeadline=Math.min(deadline,Date.now()+preparation.phaseLimitMs);
@@ -83,6 +84,17 @@ try {
       // incarnations before any new immutable layout plan can be issued.
       try {
         const before=await discover();
+        if (preparation.type === 'observe_space' && before.completeness === 'complete') {
+          const target = before.spaces.find(space => space.uuid === preparation.spaceUuid);
+          const focused = before.spaces.filter(space => space.focused && !space.ignoredDisplay);
+          const visible = before.spaces.filter(space => space.display === target?.display && space.visible);
+          // Restore the desktop that this observation actually changed. The
+          // preview may predate a focus change made before the command ran.
+          if (focused.length === 1) {
+            preparation = { ...preparation, returnSpaceUuid: focused[0].uuid,
+              returnDisplaySpaceUuid: visible.length === 1 ? visible[0].uuid : undefined };
+          }
+        }
         const departure=preparationDepartureCommand(preparation,before);
         if(departure)await mutate(departure[1],{type:'preparation_focus_departure',spaceUuid:preparation.departureSpaceUuid,reversible:false},confirmFocus(before,preparation.departureSpaceUuid));
         const [exe,arguments_]=preparationCommand(preparation,departure ? await discover() : before);
@@ -137,6 +149,8 @@ try {
       }
       // Its final geometry and ownership are already part of workspace actions.
       // The final aggregate comparison validates those same postconditions.
+    } else if (action === 'pinned-focus') {
+      await executePinnedFocus(envelope.plan, executable, dependencies);
     } else if(action==='pinned-workspace') {
       await executePinnedWorkspace(envelope.plan,executable,dependencies);
       await durableJson(createdFile,createdSpaces);

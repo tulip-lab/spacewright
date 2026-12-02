@@ -166,13 +166,18 @@ function validateLayout(node, path, roles, errors, usedRoles, seen = new Set()) 
       else if (usedRoles.has(region.role)) errors.push(`${path}.regions[${index}].role places window role "${region.role}" more than once`);
       else usedRoles.add(region.role);
       const regionPath = `${path}.regions[${index}]`;
-      rejectUnknown(region, new Set(['role', 'grid', 'move_abs', 'resize_abs', 'fit', 'overlapWith']), regionPath, errors);
+      rejectUnknown(region, new Set(['role', 'grid', 'move_abs', 'resize_abs', 'fit', 'overlapWith', 'expandWhenAbsent']), regionPath, errors);
       const hasGrid = typeof region.grid === 'string' && /^[0-9]+:[0-9]+:[0-9]+:[0-9]+:[0-9]+:[0-9]+$/.test(region.grid);
       const hasAbsolute = typeof region.move_abs === 'string' || typeof region.resize_abs === 'string';
       if (!hasGrid && !hasAbsolute) errors.push(`${path}.regions[${index}] must define grid or absolute geometry`);
       if (region.overlapWith !== undefined && (!Array.isArray(region.overlapWith)
         || region.overlapWith.some(role => role === region.role || !node.regions.some(other => other.role === role)))) {
         errors.push(`${regionPath}.overlapWith must name other roles in this canvas`);
+      }
+      const expansion = region.expandWhenAbsent;
+      if (expansion && (!hasGrid || hasAbsolute || region.fit?.group || !Array.isArray(expansion.roles)
+        || expansion.roles.some(role => role === region.role || !node.regions.some(other => other.role === role)))) {
+        errors.push(`${regionPath}.expandWhenAbsent requires a grid and names of other canvas roles without a fit group`);
       }
       if (region.fit !== undefined) {
         const fit = region.fit;
@@ -534,7 +539,9 @@ export function remapTallLayout(actions, topPercent = 50) {
     if (!action.grid) return action;
     const fallbackGrid = action.fit?.fallbackGrid && (groups.get(action.fit.group)?.[index]
       || remapTallGrid(action.fit.fallbackGrid, topPercent));
-    return { ...action, grid: grids[index], ...(fallbackGrid ? { fit: { ...action.fit, fallbackGrid } } : {}) };
+    const expansion = action.expandWhenAbsent;
+    return { ...action, grid: grids[index], ...(fallbackGrid ? { fit: { ...action.fit, fallbackGrid } } : {}),
+      ...(expansion ? { expandWhenAbsent: { ...expansion, grid: remapTallGrid(expansion.grid, topPercent) } } : {}) };
   });
 }
 

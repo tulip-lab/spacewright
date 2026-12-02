@@ -9,7 +9,7 @@ export async function confirmPendingMutation(verify, discover, {poll, check, del
     await check();
     try { return await verify(await discover()); }
     catch(error) {
-      if(!['SPACEWRIGHT_GEOMETRY_PENDING','SPACEWRIGHT_FOCUS_PENDING'].includes(error.code) || attempt===4)throw error;
+      if(!['SPACEWRIGHT_GEOMETRY_PENDING','SPACEWRIGHT_FOCUS_PENDING','SPACEWRIGHT_SPACE_PENDING'].includes(error.code) || attempt===4)throw error;
       await poll();await delay(100);
     }
   }
@@ -64,18 +64,18 @@ function resolveFocusAnchor(snapshot, anchor) {
   return space;
 }
 
-async function focusForResize(snapshot, anchor, type, mutate) {
+async function focusSpace(snapshot, anchor, type, mutate) {
   const space = resolveFocusAnchor(snapshot, anchor);
-  if (space.focused) return;
+  if (space.focused && space.visible) return;
   await mutate(['-m', 'space', '--focus', String(space.index)], {
     type, spaceUuid: anchor.uuid, targetDisplayUuid: anchor.displayUuid, reversible: false
   }, after => {
     if (after.completeness !== 'complete') {
-      throw Object.assign(new Error(`resize focus discovery incomplete: ${after.message}`), { code: 'SPACEWRIGHT_FOCUS_PENDING' });
+      throw Object.assign(new Error(`Space focus discovery incomplete: ${after.message}`), { code: 'SPACEWRIGHT_FOCUS_PENDING' });
     }
     const focused = resolveFocusAnchor(complete(after), anchor);
     if (!focused.focused || !focused.visible) {
-      throw Object.assign(new Error('resize focus did not settle'), { code: 'SPACEWRIGHT_FOCUS_PENDING' });
+      throw Object.assign(new Error('Space focus did not settle'), { code: 'SPACEWRIGHT_FOCUS_PENDING' });
     }
     return true;
   });
@@ -87,7 +87,7 @@ async function restoreResizeFocus(query, target, returnTo, mutate) {
     const snapshot = complete(await query());
     // The user may have switched Spaces during the retry.
     if (!resolveFocusAnchor(snapshot, previous).focused) return;
-    await focusForResize(snapshot, anchor, 'resize_focus_restore', mutate);
+    await focusSpace(snapshot, anchor, 'resize_focus_restore', mutate);
     previous = anchor;
   }
 }
@@ -118,7 +118,7 @@ async function resizeWithFocusRetry({ before, resolve, apply, query, discover, m
     if (!resolveFocusAnchor(fresh, returnTo.at(-1)).focused || !resolveFocusAnchor(fresh, returnTo[0]).visible) throw error;
     let completed = false;
     try {
-      await focusForResize(fresh, target, 'resize_focus', mutate);
+      await focusSpace(fresh, target, 'resize_focus', mutate);
       const focusedTarget = resolve(await discover());
       if (!focusedTarget.space.focused || !focusedTarget.space.visible) throw error;
       await apply(focusedTarget);
@@ -218,7 +218,7 @@ export async function executePinnedWorkspace(plan,workspaceId,{discover,mutate,r
               if (!before.space.visible) {
                 preparedFocus = resizeFocusContext(start, before.space);
                 if (!preparedFocus) throw new Error('could not confirm focus for planned workspace resize');
-                await focusForResize(start, preparedFocus.target, 'resize_focus', mutate);
+                await focusSpace(start, preparedFocus.target, 'resize_focus', mutate);
                 before = resolve(await discover());
               }
             }
@@ -244,9 +244,35 @@ export async function executePinnedCleanup(plan,{discover,mutate}) {
     if(!display || space.display!==display.index)throw new Error('cleanup display changed; replan required');
     if(snapshot.windows.some(w=>w.space===space.index && windowOccupiesSpace(w,plan.nonoccupyingGhostApps)))throw new Error('planned cleanup Space is occupied; retained');
     if(snapshot.spaces.filter(s=>s.display===space.display).length<=1)throw new Error('cleanup would remove the last surviving Space');
-    await mutate(['-m','space',String(space.index),'--destroy'],{...action,reversible:false},s=>!s.spaces.some(x=>x.uuid===action.spaceUuid));
+    await mutate(['-m','space',String(space.index),'--destroy'],{...action,reversible:false}, after => {
+      if (after.completeness === 'complete') {
+        complete(after);
+        const displays = after.displays.filter(item => item.uuid === action.displayUuid && !item.ignored);
+        if (displays.length !== 1) throw new Error('cleanup display changed during confirmation; replan required');
+        if (!after.spaces.some(item => item.uuid === action.spaceUuid)) return true;
+        const remaining = spaceFor(after, action.spaceUuid, [action.label]);
+        if (remaining.display !== displays[0].index) {
+          throw new Error('cleanup Space moved during confirmation; replan required');
+        }
+      }
+      throw Object.assign(new Error('Space removal was not confirmed for the planned UUID'), { code: 'SPACEWRIGHT_SPACE_PENDING' });
+    });
   }
 }
+export async function executePinnedFocus(plan, workspaceId, { discoverFocus, mutate, createdSpaces = {} }) {
+  if (!plan.actions.some(action => action.type === 'focus_workspace' && action.workspaceId === workspaceId)) {
+    throw new Error('workspace focus outside the fixed plan');
+  }
+  const workspace = plan.workspaces.find(item => item.workspaceId === workspaceId);
+  if (!workspace) throw new Error('focus workspace outside the fixed plan');
+  const snapshot = complete(await discoverFocus());
+  await focusSpace(snapshot, {
+    uuid: workspace.targetSpace?.uuid || createdSpaces[workspaceId],
+    label: workspace.label,
+    displayUuid: workspace.targetDisplay?.uuid
+  }, 'workspace_focus', mutate);
+}
+
 export async function executePinnedOrder(plan,{discover,mutate,createdSpaces={}}) {
   if(!plan.actions.some(a=>a.type==='order_spaces'))return;
   const order=plan.actions.find(a=>a.type==='order_spaces');

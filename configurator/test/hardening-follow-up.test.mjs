@@ -15,7 +15,7 @@ import { join } from 'node:path';
 import { execFile,execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createAutomationMonitor } from '../lib/automation-monitor.mjs';
-import { executePreparation, preparationsFor } from '../lib/adapter-preparation.mjs';
+import { executePreparation, optionalAxRecoveryWindows, preparationsFor } from '../lib/adapter-preparation.mjs';
 import { withConfigurationWrite,stableRead,atomicText,generationDocument } from '../lib/config-store.mjs';
 import { spawn } from 'node:child_process';
 import { readSpaceLabelHints } from '../lib/space-label-history.mjs';
@@ -849,4 +849,33 @@ test('optional Calendar can be observed in a different managed Space on the same
   assert.equal(observation.returnSpaceUuid, 'S');
   value.windows.push({ ...value.windows.at(-1), id: 21 });
   assert.deepEqual(preparationsFor(normalizeSnapshot(value, machine), desired), []);
+});
+
+test('Sidecar Coding Control observes one Cyberduck window left on another managed display', () => {
+  const value = raw();
+  value.displays.push({ index: 2, uuid: 'IPAD', frame: { x: 1000, y: 0, w: 900, h: 700 } });
+  Object.assign(value.spaces[0], { 'has-focus': true });
+  value.spaces.push(
+    { index: 4, uuid: 'CONTROL', display: 2, label: 'coding_control', type: 'float' },
+    { index: 5, uuid: 'CALENDAR', display: 2, label: 'gtd_calendar', type: 'float' }
+  );
+  const missing = { ...value.windows[0], title: '', 'has-ax-reference': false, 'can-move': false, 'can-resize': false };
+  value.windows.push(
+    { ...missing, id: 21, app: 'Cyberduck', pid: 21, processFingerprint: 'cyberduck-process', space: 1, display: 1 },
+    { ...missing, id: 22, app: 'Calendar', pid: 22, processFingerprint: 'calendar-process', space: 4, display: 2 }
+  );
+  const role = (appKey, app) => ({ role: appKey, appKey, appNames: [app], required: false, selector: { movable: true } });
+  const control = { workspaceId: 'coding_control', label: 'coding_control', displayRole: 'sidecar', windows: [role('cyberduck', 'Cyberduck')] };
+  const desired = { workspaces: [
+    { workspaceId: 'coding', label: value.spaces[0].label, windows: [] }, control,
+    { workspaceId: 'gtd_calendar', label: 'gtd_calendar', displayRole: 'sidecar', windows: [role('calendar', 'Calendar')] }
+  ] };
+  const snapshot = normalizeSnapshot(value, machine);
+  const preparations = preparationsFor(snapshot, desired);
+  assert.equal(preparations.find(item => item.role === 'cyberduck').spaceUuid, 'S');
+  assert.deepEqual(optionalAxRecoveryWindows(preparations, snapshot).map(item => item.app), ['Cyberduck', 'Calendar']);
+  assert.ok(!preparationsFor(normalizeSnapshot(value, { ...machine, displayKinds: { D: 'ignored' } }), desired)
+    .some(item => item.role === 'cyberduck'));
+  control.displayRole = 'primary';
+  assert.ok(!preparationsFor(snapshot, desired).some(item => item.role === 'cyberduck'));
 });

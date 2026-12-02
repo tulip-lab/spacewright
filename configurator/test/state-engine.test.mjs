@@ -649,3 +649,24 @@ test('a preferred title selects the meeting over the launcher without breaking t
   assert.equal(selectRole([launcher, meeting, { ...meeting, id: 77 }], role, { targetSpace: 1 }).ambiguous, true);
   assert.deepEqual(selectRole([launcher], role).selected.map(w => w.id), [launcher.id]);
 });
+
+test('an expansion uses the larger grid only when the extra region is free', () => {
+  const config = starterConfig();
+  const { coding } = config.workspaces;
+  coding.variants.solo.layout = { type: 'canvas', regions: [
+    { role: 'editor', grid: '2:2:0:1:1:1', expandWhenAbsent: { roles: ['assistant'], grid: '2:1:0:1:1:1' } },
+    { role: 'assistant', grid: '2:2:1:1:1:1' }
+  ] };
+  assert.equal(validateV2(config).valid, true);
+  const initial = fixture();
+  const layoutGrid = snapshot => {
+    const desired = buildDesiredState(config, compileV2(config), { kind:'workspace', id:'coding', mode:'solo' }, snapshot);
+    const comparison = compareState(snapshot, desired, { displayBindings: { primary:'DISPLAY-PRIMARY' } });
+    return comparison.drifts.find(item => item.code === 'window_geometry_mismatch' && item.role === 'editor')?.grid;
+  };
+  assert.equal(layoutGrid(initial), '2:2:0:1:1:1');
+  const snapshot = { ...initial, windows: [initial.windows[0]] };
+  assert.equal(layoutGrid(snapshot), '2:1:0:1:1:1');
+  snapshot.windows.push({ ...initial.windows[1], app: 'Unmanaged', frame: { x:650, y:500, w:400, h:300 } });
+  assert.equal(layoutGrid(snapshot), '2:2:0:1:1:1');
+});

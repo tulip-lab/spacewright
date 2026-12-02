@@ -4,7 +4,10 @@ import { gridFrame } from './grid-geometry.mjs';
 // App launch/reopen/native fullscreen recovery remains in explicit Fish adapters;
 // it requires rediscovery and a new plan before identities can be selected.
 export function roleGrid(workspace, role, selected, index, roleSelections = {}) {
-  const configured = workspace.layout.find((item) => item.role === role)?.grid;
+  const region = workspace.layout.find(item => item.role === role);
+  const expansion = region?.expandWhenAbsent;
+  const configured = expansion?.roles.every(other => !roleSelections[other]?.length)
+    ? expansion.grid : region?.grid;
   const count = selected.length;
   if (workspace.runner === 'gtd_support' && role === 'dia') {
     if (workspace.mode === 'wide') {

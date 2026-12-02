@@ -474,6 +474,20 @@ export function compareState(snapshot, desired, machine = {}, options = {}) {
       const layout = workspace.layout.find((item) => item.role === desiredWindow.role);
       for (const [index, window] of selected.entries()) {
         let grid = roleGrid({ ...workspace, mode: workspace.mode || desired.target.mode }, desiredWindow.role, selected, index, roleSelections);
+        const display = expectedDisplay || geometryForSpace(snapshot.displays.find((display) => display.index === window.display), targetSpace?.uuid);
+        if (targetSpace && layout?.expandWhenAbsent && grid === layout.expandWhenAbsent.grid) {
+          const base = gridFrame(display, layout.grid);
+          const expanded = gridFrame(display, grid);
+          const occupied = snapshot.windows.some(other => {
+            if (other.id === window.id || other.space !== targetSpace.index || other.minimized
+              || !windowOccupiesSpace(other, desired.nonoccupyingGhostApps)) return false;
+            if (!other.frameVerified || !base || !expanded) return true;
+            const added = frameOverlap(expanded, other.frame);
+            const existing = frameOverlap(base, other.frame);
+            return added && (!existing || added.width > existing.width || added.height > existing.height);
+          });
+          if (occupied) grid = layout.grid;
+        }
         const hermesHook=desired.target.kind==='mode' && desired.postprocessors?.some(h=>h.name==='gtd_ai_expand_hermes_when_alone');
         if (hermesHook && desiredWindow.appKey==='hermes' && Object.values(roleSelections).flat().length===1
           && !snapshot.windows.some(w=>w.space===targetSpace?.index && w.id!==window.id && windowOccupiesSpace(w,desired.nonoccupyingGhostApps))) grid='1:1:0:0:1:1';
@@ -487,7 +501,6 @@ export function compareState(snapshot, desired, machine = {}, options = {}) {
           const [x,y]=expectedGeometry.move_abs.replace(/^abs:/,'').split(':').map(Number);
           expectedGeometry.move_abs=`${expectedDisplay.frame.x+x}:${expectedDisplay.frame.y+y}`;
         }
-        const display = expectedDisplay || geometryForSpace(snapshot.displays.find((display) => display.index === window.display), targetSpace?.uuid);
         const fit = fitEnabled ? layout?.fit : null;
         const geometryFor = region => {
           const frame = fit?.aspectRatio && fittedFrame(gridFrame(display, region.grid), fit);
