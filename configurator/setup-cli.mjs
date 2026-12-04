@@ -4,6 +4,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { existsSync } from 'node:fs';
 import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import {
@@ -21,6 +22,7 @@ import {
 } from './lib/config-v3.mjs';
 import { generationDocument, withConfigurationWrite, stableRead,atomicText } from './lib/config-store.mjs';
 import { detectMacHardware } from './lib/hardware-detection.mjs';
+import { writeTransitionRecord } from './lib/transition-history.mjs';
 
 const execFileAsync = promisify(execFile);
 const command = process.argv[2] || 'status';
@@ -34,6 +36,8 @@ const stateRoot = resolve(flags['state-root'] || process.env.SPACEWRIGHT_STATE_R
 const configFile = resolve(flags.config || join(configRoot, 'config.v3.json'));
 const machineFile = join(stateRoot, 'machine.json');
 const runtimeFile = resolve(flags.runtime || join(configRoot, 'generated', 'runtime.json'));
+const startedAt = Date.now();
+const issue = (code, message) => ({ code, message });
 
 async function atomicWrite(path, value) {
   await atomicText(path,`${JSON.stringify(value,null,2)}\n`);
@@ -51,23 +55,31 @@ async function detectDisplays() {
   }
   if (flags.snapshot) return JSON.parse(await readFile(resolve(flags.snapshot), 'utf8'));
   try {
-    const { stdout } = await execFileAsync('yabai', ['-m', 'query', '--displays'], { timeout: 5000, maxBuffer: 1_000_000 });
-    return { unavailable: false, displays: JSON.parse(stdout) };
+    const { stdout } = await execFileAsync('yabai', ['-m', 'query', '--displays'], { timeout: 5000, killSignal: 'SIGKILL', maxBuffer: 1_000_000 });
+    const displays = JSON.parse(stdout);
+    if (!Array.isArray(displays)) throw new Error('expected a display list');
+    return { unavailable: false, displays };
   } catch (error) {
-    return { unavailable: true, displays: [], message: `display discovery failed: ${error.message}` };
+    const discoveryIssue = error.killed
+      ? issue('display_query_timeout', 'yabai did not return the display list within 5 seconds. Check the yabai service.')
+      : issue('display_query_failed', `yabai display query failed: ${(error.stderr || error.message).trim()}`);
+    return { unavailable: true, displays: [], issue: discoveryIssue };
   }
 }
 
 async function inspect() {
-  if (!existsSync(configFile)) throw new Error(`v3 configuration not found at ${configFile}`);
+  if (!existsSync(configFile)) throw Object.assign(new Error(`v3 configuration not found at ${configFile}; run spacewright configure`), { code: 'configuration_missing' });
   const [document, hardware, snapshot] = await Promise.all([
-    stableRead(configFile,machineFile),
+    stableRead(configFile,machineFile).catch(error => {
+      if (error instanceof SyntaxError) throw Object.assign(new Error('SpaceWright configuration or machine state contains invalid JSON'), { code: 'configuration_invalid' });
+      throw error;
+    }),
     detectHardware(),
     detectDisplays()
   ]);
   const {config,machine}=document;
   const validation = validateV3(config);
-  if (!validation.valid) throw new Error(`configuration is invalid:\n${validation.errors.join('\n')}`);
+  if (!validation.valid) throw Object.assign(new Error(`configuration is invalid:\n${validation.errors.join('\n')}`), { code: 'configuration_invalid' });
   const selectedHardware = selectHardwareProfile(config, machine, hardware);
   const key = topologyKey(describeDisplays(snapshot, machine));
   const confirmedSetup = confirmedSetupFor(snapshot, machine);
@@ -90,6 +102,47 @@ async function inspect() {
 }
 
 function print(value) { process.stdout.write(`${JSON.stringify(value, null, 2)}\n`); }
+
+async function showInfo(title, detail) {
+  const helper = new URL('../bin/spacewright-setup-info', import.meta.url).pathname;
+  if (!existsSync(helper)) throw new Error('setup display helper is missing; reinstall SpaceWright (use setup status for JSON)');
+  const child = spawn(helper, [title, detail], { detached: true, stdio: 'ignore' });
+  await new Promise((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
+  child.unref();
+}
+
+function readinessIssue(value, bindingStatus) {
+  if (value.snapshot.unavailable) return value.snapshot.issue || issue('display_query_failed', value.snapshot.message || 'Display discovery is unavailable.');
+  if (!value.displays.some(display => !display.ignored)) return issue('no_usable_displays', 'yabai reported no usable displays.');
+  if (!value.machine.hardwareProfileConfirmed || !value.selectedHardware.id) return issue('hardware_unconfirmed', 'The hardware profile has not been confirmed. Run spacewright configure --view=hardware.');
+  if (!value.confirmedSetup || !value.setupCandidates.includes(value.confirmedSetup)) return issue('setup_unconfirmed', 'The current hardware/display setup has not been confirmed. To confirm the current setup, run spacewright configure --view=hardware.');
+  if (!bindingStatus.ready) return issue('display_roles_unbound', `Display roles require confirmation: ${bindingStatus.missingRoles.join(', ')}. Run spacewright configure --view=hardware.`);
+  return null;
+}
+
+async function shortcutFailure(reason, status = {}) {
+  const workspace = positional[0] === 'mode:auto' ? undefined : positional[0].slice('workspace:'.length);
+  const phase = reason.message.split('\n')[0];
+  const finishedAt = Date.now();
+  const result = {
+    ...status, ready: false, reason, status: 'failed', stage: 'setup_preflight',
+    scope: workspace ? 'workspace' : 'mode', workspace, mode: workspace ? undefined : 'auto',
+    targetLabel: workspace || 'Auto', phase, startedAt: new Date(startedAt).toISOString(),
+    finishedAt: new Date(finishedAt).toISOString(), durationMs: finishedAt - startedAt
+  };
+  if (flags.json) print({ ...result, dryRun: Boolean(flags['dry-run']) });
+  process.stderr.write(`spacewright: ${reason.message}\n`);
+  if (!flags['dry-run']) {
+    const runId = `${startedAt}-${process.pid}-${randomBytes(4).toString('hex')}`;
+    const { ready, scope, targetLabel, mode, phase, stage, durationMs, startedAt: start, finishedAt: finish } = result;
+    try {
+      await writeTransitionRecord(stateRoot, { schemaVersion: 1, runId, status: 'failed', ready, scope,
+        workspace, targetLabel, mode, phase, stage, durationMs, startedAt: start, finishedAt: finish, reason: { code: reason.code, message: phase } });
+    } catch (error) { process.stderr.write(`spacewright: setup preflight history unavailable: ${error.message}\n`); }
+    if (!flags.json && process.env.SPACEWRIGHT_BANNER_DISABLE !== '1') await showInfo(result.targetLabel, phase).catch(() => {});
+  }
+  process.exitCode = 1;
+}
 
 async function persistSetup(value, next) {
   // Compile and validate the complete candidate before publishing either file.
@@ -114,18 +167,24 @@ async function persistSetup(value, next) {
 function validateOptions() {
   const valued = ['config-root', 'state-root', 'config', 'runtime', 'snapshot', 'model'];
   for (const [key, value] of Object.entries(flags)) {
-    if (key === 'dry-run' && value === true) continue;
+    if ((key === 'dry-run' || key === 'json' && command === 'shortcut') && value === true) continue;
     if (!valued.includes(key)) throw new Error(`unknown option or invalid flag: --${key}`);
     if (value === true || !value) throw new Error(`--${key} requires a value (--${key}=value)`);
   }
-  const maximum = command === 'confirm' ? 2 : ['ignore-display', 'include-display'].includes(command) ? 1 : 0;
+  const maximum = command === 'confirm' ? 2 : ['ignore-display', 'include-display', 'shortcut'].includes(command) ? 1 : 0;
   if (positional.length > maximum) throw new Error(`unexpected positional argument for ${command}`);
+  if (command === 'shortcut' && !/^(mode:auto|workspace:[a-z][a-z0-9_]*)$/.test(positional[0] || '')) throw new Error('invalid automatic shortcut target');
 }
 
+let optionsValidated = false;
 try {
   validateOptions();
+  optionsValidated = true;
   const value = await inspect();
-  if (command === 'detect' || command === 'status' || command === 'show') {
+  if (value.snapshot.unavailable && ['confirm', 'activate', 'ignore-display', 'include-display'].includes(command)) {
+    throw new Error(value.snapshot.issue?.message || value.snapshot.message || 'Display discovery is unavailable.');
+  }
+  if (['detect', 'status', 'show', 'shortcut'].includes(command)) {
     const { confirmedSetup } = value;
     const setup = confirmedSetup ? value.config.hardwareProfiles?.[value.selectedHardware.id]?.setups?.[confirmedSetup] : null;
     const bindingStatus = confirmedSetup && value.selectedHardware.id
@@ -136,7 +195,8 @@ try {
     catch (error) {
       if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error;
     }
-    const ready = Boolean(value.machine.hardwareProfileConfirmed && confirmedSetup && value.setupCandidates.includes(confirmedSetup) && bindingStatus.ready);
+    const reason = readinessIssue(value, bindingStatus);
+    const ready = !reason;
     const status = {
       mutates: false,
       hardware: value.hardware,
@@ -155,23 +215,21 @@ try {
       workspaceConfigurations: setup?.workspaceConfigurations || {},
       bindingStatus,
       workspaceDisplayRoles: setup?.lanes.map(lane => lane.role) || [],
-      ready
+      ready,
+      reason
     };
-    if (command !== 'show') print(status);
+    if (command === 'shortcut' && !ready) await shortcutFailure(reason, status);
+    else if (command !== 'show') print(status);
     else {
       const title = `${status.hardwareProfileName || 'Mac'} · ${status.setupName || status.topologyKey}`;
       const lines = status.displays.map(d => {
         const roles = Object.entries(status.displayBindings).filter(([, uuid]) => uuid === d.uuid).map(([role]) => role);
         return `${d.ignored ? 'ignored' : roles.join(' / ') || 'unassigned'}: ${d.kind} · ${d.orientation} · ${d.frame.w}×${d.frame.h}`;
       });
-      const detail = `${status.ready ? 'Ready' : 'Confirmation required — open Hardware & Setups'}\n${lines.join('\n')}`;
+      const detail = `${status.reason?.message || 'Ready'}\n${lines.join('\n')}`;
       process.stdout.write(`${title}\n${detail}\n`);
       if (!flags['dry-run']) {
-        const helper = new URL('../bin/spacewright-setup-info', import.meta.url).pathname;
-        if (!existsSync(helper)) throw new Error('setup display helper is missing; reinstall SpaceWright (use setup status for JSON)');
-        const child = spawn(helper, [title, detail], { detached: true, stdio: 'ignore' });
-        await new Promise((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
-        child.unref();
+        await showInfo(title, detail);
       }
     }
   } else if (command === 'confirm') {
@@ -211,6 +269,9 @@ try {
     throw new Error('usage: setup-cli.mjs <detect|status|confirm|activate|ignore-display|include-display> [hardware-profile|display-uuid] [setup] [--config=path] [--snapshot=path] [--model=id]');
   }
 } catch (error) {
-  process.stderr.write(`${error.message}\n`);
-  process.exitCode = 1;
+  if (command === 'shortcut' && optionsValidated) await shortcutFailure(issue(error.code || 'setup_preflight_failed', error.message));
+  else {
+    process.stderr.write(`${error.message}\n`);
+    process.exitCode = 1;
+  }
 }

@@ -157,6 +157,13 @@ the shared controller without applying a physical display profile. Explicit
 Mode-free `spacewright workspace ID` resolves the same setup without saving or
 activating machine state first; its dry run includes the actual target-scoped plan.
 
+`spacewright setup status` gives the reason when the setup cannot be used. A
+yabai display-query timeout and an unconfirmed setup have distinct messages.
+Live shortcuts record setup preflight failures in `spacewright transition-history`
+and surface the latest attempt in `spacewright mode-status`. Add
+`--dry-run --json` to read the same failure from `reason.code` and
+`reason.message` without writing history.
+
 If a window opens, closes, or changes identity during execution, the object
 check stops the transition because its plan may no longer be safe. Earlier
 actions may already have completed. Once the desktop has settled, run

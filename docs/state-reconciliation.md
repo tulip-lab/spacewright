@@ -49,6 +49,12 @@ Other errors, cancellation and total-deadline expiry never trigger recovery.
 A real native window with missing AX information still occupies its Space for cleanup.
 Most optional roles report an unavailable window without requesting Space
 observation or a yabai restart. Other available roles can still be arranged.
+When the required Thunderbird window in a `primary_helper` workspace only
+fails its title requirement, a unique standard window already on the labeled
+mail Space can get one bounded observation. The existing selector must then
+match the same window. Compose exclusions and ambiguity checks still apply.
+The blocker reports candidate rejection reasons if observation cannot help.
+
 For the Outlook helper in an active `primary_helper` mail workspace, an AX-less
 window already in the labeled mail Space reserves its mail region. Layout first
 tries Outlook's AppleScript bounds interface in place, avoiding a Space switch.
@@ -95,7 +101,21 @@ or restoration is interrupted, the error reports the saved checkpoint and
 `spacewright repair-yabai --resume=RUN_ID` restores it without another restart.
 Unfinished restoration blocks subsequent apply runs until it is resolved;
 changing Space ownership, window identity or display topology stops restoration.
-After restart has been attempted, a saved window disappearing no longer blocks
+
+Completed apply runs save a local Space label checkpoint when the desktop is
+eligible for recovery. To seed it before the next layout, run
+`spacewright repair-yabai --save-checkpoint`. Add `--dry-run` to preview the
+checkpoint without saving it.
+
+When yabai times out before a fresh snapshot is possible, use
+`spacewright repair-yabai --unresponsive --dry-run` to inspect the saved labels.
+The live command explicitly restarts the timed-out service once. It verifies
+the current configuration, displays, Space UUIDs, ownership and layout before
+restoring labels. This path restores Space labels only. A mismatched desktop
+stops restoration, and the reported `--resume=RUN_ID` command retries label
+restoration after the desktop matches the checkpoint again.
+
+In guarded recovery, a saved window disappearing after restart no longer blocks
 metadata restoration. Recovery records its ID, app and observation time in
 `disappearedWindows`, retaining the original saved identity to detect ID reuse.
 Every surviving saved window must still have the same process identity and Space

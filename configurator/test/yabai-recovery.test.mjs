@@ -1,6 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { recoverYabai, recoveryPreview, assertServiceRecoveryInput } from '../lib/yabai-recovery.mjs';
+import { execFile } from 'node:child_process';
+import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
+import { createLabelCheckpoint, recoverUnresponsiveYabai, recoverYabai, recoveryPreview, assertServiceRecoveryInput } from '../lib/yabai-recovery.mjs';
 import { starterConfig, compileV2 } from '../lib/config-v2.mjs';
 import { buildDesiredState, compareState, buildExecutionPlan } from '../lib/state-engine.mjs';
 import { executionCensus, isObservationOverlay, selectRole } from '../lib/window-policy.mjs';
@@ -16,6 +21,88 @@ const snapshot = () => ({completeness:'complete',capturedAt:new Date().toISOStri
   windows:[{id:10,pid:100,processFingerprint:'process-100',app:'Dia',bundleId:'',space:1,
     role:'AXWindow',subrole:'AXStandardWindow',hasAxReference:false,frameVerified:true,
     frame:{x:4,y:35,w:1192,h:1700},movable:false,resizable:false}]});
+
+test('cold recovery CLI saves a read-only preview, then restarts once and restores labels by UUID', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'spacewright-cold-yabai-'));
+  const configRoot = join(root, 'config'), stateRoot = join(root, 'state'), fakeBin = join(root, 'bin');
+  const fixtureFile = join(root, 'yabai.json');
+  const executable = new URL('../../bin/spacewright', import.meta.url).pathname;
+  const env = { ...process.env, PATH: `${fakeBin}:${process.env.PATH}`, SPACEWRIGHT_CONFIG_ROOT: configRoot,
+    SPACEWRIGHT_STATE_ROOT: stateRoot, SPACEWRIGHT_COLD_YABAI_FIXTURE: fixtureFile };
+  const repair = async (...args) => JSON.parse((await promisify(execFile)(executable, ['repair-yabai', ...args], { env })).stdout);
+  try {
+    await Promise.all([mkdir(configRoot), mkdir(stateRoot), mkdir(fakeBin)]);
+    await writeFile(join(configRoot, 'config.v2.json'), JSON.stringify(starterConfig()));
+    await writeFile(fixtureFile, JSON.stringify({ ...snapshot(), windows: [], timedOut: false, commands: [] }));
+    await writeFile(join(fakeBin, 'yabai'), `#!${process.execPath}
+const fs = require('node:fs');
+const path = process.env.SPACEWRIGHT_COLD_YABAI_FIXTURE;
+const current = JSON.parse(fs.readFileSync(path, 'utf8'));
+const args = process.argv.slice(2);
+if (args[0] === '--restart-service') {
+  current.timedOut = false;
+  current.spaces.forEach(space => { space.label = ''; space.index = 3 - space.index; });
+} else if (args[1] === 'query') {
+  if (current.timedOut) setTimeout(() => {}, 20000);
+  else console.log(JSON.stringify(current[args[2].slice(2)]));
+  return;
+} else if (args[1] === 'space' && args[3] === '--label') {
+  current.spaces.find(space => space.index === Number(args[2])).label = args[4];
+} else process.exit(97);
+current.commands.push(args);
+fs.writeFileSync(path, JSON.stringify(current));
+`, { mode: 0o755 });
+    assert.equal((await repair('--save-checkpoint', '--dry-run')).mutates, false);
+    assert.deepEqual(await readdir(stateRoot), []);
+    const saved = await repair('--save-checkpoint');
+    assert.equal(saved.desktopMutates, false);
+    assert.equal(JSON.parse(await readFile(saved.path)).spaces.length, 2);
+    await assert.rejects(repair('--unresponsive', '--dry-run'), /answered the display query/);
+    const fixture = JSON.parse(await readFile(fixtureFile));
+    fixture.timedOut = true;
+    await writeFile(fixtureFile, JSON.stringify(fixture));
+    const preview = await repair('--unresponsive', '--dry-run');
+    assert.equal(preview.mutates, false);
+    assert.equal(preview.spaces.length, 2);
+    assert.deepEqual(JSON.parse(await readFile(fixtureFile)).commands, []);
+    const result = await repair('--unresponsive');
+    assert.equal(result.status, 'completed');
+    assert.deepEqual(result.restored, ['space_labels']);
+    const current = JSON.parse(await readFile(fixtureFile));
+    assert.deepEqual(current.commands, [['--restart-service'], ['-m', 'space', '2', '--label', 'work'],
+      ['-m', 'space', '1', '--label', 'personal']]);
+    assert.equal(JSON.parse(await readFile(result.checkpoint)).status, 'completed');
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('cold recovery rejects changed ownership and resumes label restoration without restarting again', async () => {
+  const live = snapshot();
+  const checkpoint = createLabelCheckpoint(live, 'configuration');
+  const commands = [];
+  let saved;
+  const dependencies = {
+    configDigest: 'configuration',
+    probe: async () => ({ code: 124, timedOut: true }), discover: async () => structuredClone(live),
+    discoverSpaces: async () => structuredClone(live), check: async () => {}, consume: async () => {},
+    persist: async value => { saved = value; },
+    mutate: async (args, intent, verify) => {
+      commands.push(args);
+      if (args[0] === '--restart-service') {
+        assert.equal(saved.status, 'restart_attempted');
+        live.spaces[1].uuid = 'changed';
+        for (const space of live.spaces) space.label = '';
+      } else live.spaces.find(space => space.uuid === intent.spaceUuid).label = intent.label;
+      assert.equal(await verify(), true);
+    }
+  };
+  await assert.rejects(recoverUnresponsiveYabai({ ...dependencies, checkpoint }), /Space identity/);
+  assert.deepEqual(commands, [['--restart-service']]);
+  live.spaces[1].uuid = 'B';
+  await assert.rejects(recoverUnresponsiveYabai({ ...dependencies, checkpoint: saved, configDigest: 'changed' }), /no compatible/);
+  await recoverUnresponsiveYabai({ ...dependencies, checkpoint: saved });
+  assert.deepEqual(live.spaces.map(space => space.label), ['work', 'personal']);
+  assert.equal(commands.filter(args => args[0] === '--restart-service').length, 1);
+});
 
 test('native window geometry is confirmed after asynchronous frame updates without reissuing a command',async()=>{
   let reads=0,polls=0;

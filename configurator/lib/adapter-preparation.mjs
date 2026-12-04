@@ -1,4 +1,4 @@
-import { selectRole, workspaceIsActive, finalWindowOwners, isTransientTooltip } from './window-policy.mjs';
+import { selectRole, selectorResult, workspaceIsActive, finalWindowOwners, isTransientTooltip } from './window-policy.mjs';
 import { sameWindowIdentity } from './recovery.mjs';
 import { geometryForSpace, gridFrame } from './grid-geometry.mjs';
 
@@ -46,14 +46,22 @@ export function axReferenceError(preparation) {
   const windows = preparation.windows.map(w => `${w.app} (${w.id})`).join(', ');
   return Object.assign(new Error(`yabai window references unavailable after Space observation: ${windows}. A bounded service recovery is required before layout; use spacewright repair-yabai if automatic recovery cannot complete.`), { code: 'SPACEWRIGHT_AX_UNAVAILABLE' });
 }
-function spaceObservations(snapshot,desired,owners) {
+function spaceObservations(snapshot, desired, owners, { attemptedOptionalWindows, displayBindings }) {
   const spaces=new Map();
+  const titleObservations = [];
   for(const workspace of desired.workspaces)for(const role of workspace.windows) {
     if(role.ownership!=='independent' && owners.get(role.appKey)!==workspace.workspaceId)continue;
     // An inaccessible optional window must not block all other roles or
     // trigger a service restart. Keep it in the occupancy census and report
     // it as unavailable; a later run can select it once AX access returns.
     if(!role.required)continue;
+    if (!attemptedOptionalWindows.has(`${workspace.workspaceId}:${role.role}:observe_space`)) {
+      const observation = thunderbirdTitleObservation(snapshot, workspace, role, displayBindings[workspace.displayRole]);
+      if (observation) {
+        titleObservations.push(observation);
+        continue;
+      }
+    }
     // A unique one-window selection need not recover other AX-less app surfaces.
     // Keep unknown surfaces in discovery and occupancy checks.
     const selection=selectRole(snapshot.windows,role,{targetSpace:snapshot.spaces.find(s=>s.label===workspace.label && !s.ignoredDisplay)?.index});
@@ -81,10 +89,10 @@ function spaceObservations(snapshot,desired,owners) {
       if(!preparation.roles.some(r=>r.workspaceId===workspace.workspaceId && r.role===role.role))preparation.roles.push({workspaceId:workspace.workspaceId,role:role.role});
     }
   }
-  return [...spaces.values()];
+  return [...spaces.values(), ...titleObservations];
 }
 
-function optionalSpaceObservation(snapshot, workspace, role, window) {
+function boundedSpaceObservation(snapshot, workspace, role, window) {
   const space = snapshot.spaces.find(s => s.index === window.space);
   const display = snapshot.displays.find(d => d.index === space?.display);
   const departure = snapshot.spaces.find(s => s.display === space?.display && s.uuid !== space?.uuid);
@@ -96,6 +104,26 @@ function optionalSpaceObservation(snapshot, workspace, role, window) {
     returnSpaceUuid:snapshot.spaces.find(s=>s.focused)?.uuid,bestEffort:true,
     ...(visible.length === 1 ? { returnDisplaySpaceUuid: visible[0].uuid } : {}),
     sideEffects:['focus_space','restore_focus'],phaseLimitMs:3000,budget:'confirmation',requiresReplan:true};
+}
+
+function thunderbirdTitleObservation(snapshot, workspace, role, displayUuid) {
+  if (workspace.runner !== 'primary_helper' || role.role !== 'primary' || role.appKey !== 'thunderbird'
+    || !role.required || !role.selector?.title_include || role.cardinality === 'many') return null;
+  const spaces = snapshot.spaces.filter(space => space.label === workspace.label && !space.ignoredDisplay);
+  if (spaces.length !== 1) return null;
+  const [space] = spaces;
+  if (snapshot.displays.find(display => display.index === space.display)?.uuid !== displayUuid
+    || selectRole(snapshot.windows, role).eligible.length) return null;
+  // A missing inclusion string can be stale. Keep exclusions, including the
+  // compose rule, and require a unique standard window already on this Space.
+  const candidates = snapshot.windows.filter(window =>
+    role.appNames.includes(window.app) && window.hasAxReference && window.frameVerified
+    && window.processFingerprint && window.role === 'AXWindow' && window.subrole === 'AXStandardWindow'
+    && !window.hidden && !window.sticky && !window.minimized && !window.nativeFullscreen
+    && selectorResult(window, role).reasons.every(reason => reason === 'title_missing_required_text' || reason === 'empty_title'));
+  if (candidates.length !== 1 || candidates[0].space !== space.index) return null;
+  const observation = boundedSpaceObservation(snapshot, workspace, role, candidates[0]);
+  return observation?.returnSpaceUuid ? { ...observation, verifyOriginalSelection: true } : null;
 }
 
 function isUnavailableOptionalWindow(window) {
@@ -127,7 +155,7 @@ export function preparationsFor(snapshot,desired,{attemptedOptionalWindows=new S
     ...finalWindowOwners(desired.workspaces,desired.contextualApps),
     ...finalWindowOwners(desired.workspaces.filter(workspace=>workspaceIsActive(snapshot,workspace)),desired.contextualApps)
   ]);
-  const observations=spaceObservations(snapshot,desired,owners);
+  const observations=spaceObservations(snapshot,desired,owners,{ attemptedOptionalWindows, displayBindings });
   const preparations=[...observations],seen=new Set();
   for(const workspace of desired.workspaces)for(const role of workspace.windows) {
     if(role.ownership!=='independent' && owners.get(role.appKey)!==workspace.workspaceId)continue;
@@ -160,7 +188,7 @@ export function preparationsFor(snapshot,desired,{attemptedOptionalWindows=new S
             commandPolicy:'outlook_reopen',window:identity(window),selection:role,bestEffort:true,
             sideEffects:['activate_app','possible_window_creation_or_replacement'],phaseLimitMs:3000,budget:'appRecovery',requiresReplan:true});
         } else if(window.id!=null && !attemptedOptionalWindows.has(`${workspace.workspaceId}:${role.role}:observe_space`)) {
-          const observation = optionalSpaceObservation(snapshot, workspace, role, window);
+          const observation = boundedSpaceObservation(snapshot, workspace, role, window);
           if (observation) {
             preparations.push(observation);
             continue;
@@ -186,7 +214,7 @@ export function preparationsFor(snapshot,desired,{attemptedOptionalWindows=new S
             && !s.ignoredDisplay && desired.workspaces.some(item => item.label === s.label));
         const observed = inTarget.length ? inTarget : origin ? candidates : [];
         if (observed.length === 1) {
-          const observation = optionalSpaceObservation(snapshot, workspace, role, observed[0]);
+          const observation = boundedSpaceObservation(snapshot, workspace, role, observed[0]);
           if (observation?.returnSpaceUuid && !observations.some(p => p.spaceUuid === observation.spaceUuid)) preparations.push(observation);
         }
       }
@@ -280,8 +308,11 @@ export async function verifyPreparation(preparation,{discover,poll,check=()=>{},
         if(!sameWindowIdentity(expected,current) || current.space!==space.index)throw new Error('observation window changed; replan required');
         return current;
       });
-      if(space.focused && windows.every(w=>w.hasAxReference)
-        && (!preparation.bestEffort || selectRole(after.windows,preparation.selection).selected.length))
+      const selection = preparation.bestEffort ? selectRole(after.windows, preparation.selection,
+        preparation.verifyOriginalSelection ? { targetSpace: space.index } : undefined).selected : [];
+      const selectable = !preparation.bestEffort || (preparation.verifyOriginalSelection
+        ? selection.length === 1 && sameWindowIdentity(preparation.window, selection[0]) : selection.length > 0);
+      if(space.focused && windows.every(w=>w.hasAxReference) && selectable)
         return {before:preparation.windows,after:windows.map(identity),requiresReplan:true};
       continue;
     }

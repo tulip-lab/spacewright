@@ -33,6 +33,104 @@ export function recoveryPreview(snapshot) {
     sideEffects: ['restart_yabai', 'reload_yabairc', 'rediscover_and_replan'] };
 }
 
+export function createLabelCheckpoint(snapshot, configDigest) {
+  recoveryPreview(snapshot);
+  const displays = snapshot.displays.map(({ uuid, frame, ignored }) => ({ uuid, frame, ignored: Boolean(ignored) }));
+  const spaces = snapshot.spaces.map(({ uuid, label, display }) => ({ uuid, label,
+    displayUuid: snapshot.displays.find(item => item.index === display)?.uuid }));
+  if (spaces.some(space => !space.displayUuid)) throw new Error('Space display ownership is incomplete');
+  if (!spaces.some(space => space.label && displays.some(display => display.uuid === space.displayUuid && !display.ignored))) {
+    throw new Error('no managed Space labels to checkpoint');
+  }
+  return { schemaVersion: 1, kind: 'cold_labels', status: 'saved', configDigest,
+    capturedAt: snapshot.capturedAt, displays, spaces };
+}
+
+export function labelRecoveryPreview(checkpoint, configDigest) {
+  if (checkpoint?.kind !== 'cold_labels' || checkpoint.schemaVersion !== 1
+    || !Number.isFinite(Date.parse(checkpoint.capturedAt))
+    || !['saved', 'restart_attempted', 'restoring', 'completed'].includes(checkpoint.status)
+    || !checkpoint.configDigest || checkpoint.configDigest !== configDigest) {
+    throw new Error('no compatible verified Space label checkpoint; save one while yabai is responsive');
+  }
+  const { displays, spaces } = checkpoint;
+  const uniqueUuids = items => Array.isArray(items) && items.length
+    && items.every(item => typeof item?.uuid === 'string' && item.uuid)
+    && new Set(items.map(item => item.uuid)).size === items.length;
+  if (!uniqueUuids(displays) || !uniqueUuids(spaces)
+    || displays.some(display => typeof display.ignored !== 'boolean'
+      || !['x', 'y', 'w', 'h'].every(key => Number.isFinite(display.frame?.[key])))
+    || spaces.some(space => typeof space.label !== 'string' || !displays.some(display => display.uuid === space.displayUuid))) {
+    throw new Error('invalid verified Space label checkpoint');
+  }
+  const labels = spaces.filter(space => space.label);
+  if (new Set(labels.map(space => space.label)).size !== labels.length) throw new Error('duplicate labels in Space recovery checkpoint');
+  const managedLabels = labels.filter(space => !displays.find(display => display.uuid === space.displayUuid).ignored);
+  if (!managedLabels.length) throw new Error('no managed Space labels to restore');
+  return { dryRun: true, mutates: false, action: 'restart_unresponsive_yabai', maxAttempts: 1,
+    capturedAt: checkpoint.capturedAt, spaces: managedLabels,
+    sideEffects: ['restart_yabai', 'reload_yabairc', 'restore_verified_space_labels'] };
+}
+
+export function assertYabaiUnresponsive(probe) {
+  if (probe.code === 0) throw new Error('yabai answered the display query; use spacewright repair-yabai for guarded recovery');
+  if (!probe.timedOut) throw new Error(`cannot establish a yabai display query timeout: ${probe.stderr || probe.code}`);
+}
+
+export async function recoverUnresponsiveYabai({ checkpoint, configDigest, probe, discover, discoverSpaces,
+  check, mutate, persist, consume, delay = ms => new Promise(resolve => setTimeout(resolve, ms)) }) {
+  const preview = labelRecoveryPreview(checkpoint, configDigest);
+  const order = items => [...items].sort((a, b) => a.uuid.localeCompare(b.uuid));
+  const managed = new Set(preview.spaces.map(space => space.uuid));
+  const continuity = snapshot => {
+    complete(snapshot);
+    const displays = snapshot.displays.map(({ uuid, frame, ignored }) => ({ uuid, frame, ignored: Boolean(ignored) }));
+    if (!equal(order(displays), order(checkpoint.displays))) throw new Error('displays changed since the Space label checkpoint');
+    const expected = new Map(checkpoint.spaces.map(space => [space.uuid, space]));
+    if (snapshot.spaces.length !== expected.size || snapshot.spaces.some(space => {
+      const saved = expected.get(space.uuid);
+      const owner = snapshot.displays.find(display => display.index === space.display)?.uuid;
+      return !saved || saved.displayUuid !== owner || space.layout !== 'float'
+        || (space.label && space.label !== saved.label);
+    })) throw new Error('Space identity, display ownership, layout or label changed since the checkpoint');
+    if (snapshot.windows.some(window => window.nativeFullscreen)) throw new Error('native fullscreen prevents Space label recovery');
+    return snapshot;
+  };
+  const read = async query => { await check(); const snapshot = await query(); await check(); return continuity(snapshot); };
+  if (checkpoint.status === 'saved') {
+    assertYabaiUnresponsive(await probe());
+    await consume('serviceRecovery');
+    await check();
+    checkpoint = { ...checkpoint, status: 'restart_attempted' };
+    await persist(checkpoint);
+    await mutate(['--restart-service'], { type: 'restart_yabai', reversible: false }, async () => {
+      for (let attempt = 0; attempt < 8; attempt++) {
+        await check();
+        const current = await discoverSpaces();
+        if (current.completeness === 'complete') { continuity(current); return true; }
+        await consume('confirmation');
+        await delay(150);
+      }
+      throw new Error('yabai did not become responsive after restart');
+    });
+  }
+  await read(discover);
+  await persist({ ...checkpoint, status: 'restoring' });
+  for (const saved of preview.spaces) {
+    const snapshot = await read(discoverSpaces);
+    const space = snapshot.spaces.find(item => item.uuid === saved.uuid);
+    if (space.label === saved.label) continue;
+    await mutate(['-m', 'space', String(space.index), '--label', saved.label],
+      { type: 'restore_space_label', spaceUuid: saved.uuid, label: saved.label, reversible: false },
+      async () => (await read(discoverSpaces)).spaces.find(item => item.uuid === saved.uuid)?.label === saved.label);
+  }
+  const final = await read(discoverSpaces);
+  const labels = final.spaces.filter(space => managed.has(space.uuid));
+  if (labels.some(space => !space.label)) throw new Error('Space label restoration did not verify');
+  await persist({ ...checkpoint, status: 'completed' });
+  return { spaces: labels.length, capturedAt: checkpoint.capturedAt, restored: ['space_labels'] };
+}
+
 export function assertServiceRecoveryInput(expected, current) {
   complete(current);
   const displays = snapshot => snapshot.displays.map(({uuid,frame})=>({uuid,frame})).sort((a,b)=>a.uuid.localeCompare(b.uuid));

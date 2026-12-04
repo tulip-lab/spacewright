@@ -355,7 +355,14 @@ export async function transitionStatus(stateRoot) {
   const transitionRoot = join(stateRoot, 'mode-transition');
   const state = await readJson(join(transitionRoot, 'status.json'), { status: 'idle' });
   const owner = await readJson(join(stateRoot, 'execution.lock', 'owner.json'));
-  return { ...state, active: Boolean(owner && await processOwnerKind(owner.pid) === 'mode-transition') };
+  const active = Boolean(owner && await processOwnerKind(owner.pid) === 'mode-transition');
+  if (!active) {
+    const [latest] = await readTransitionHistory(stateRoot, 1);
+    if (latest?.stage === 'setup_preflight' && (!state.startedAt || latest.startedAt >= state.startedAt)) {
+      return { ...latest, active };
+    }
+  }
+  return { ...state, active };
 }
 
 async function main() {
