@@ -1,5 +1,5 @@
 import { sameWindowIdentity } from './recovery.mjs';
-import { windowOccupiesSpace } from './finalization-policy.mjs';
+import { hasVerifiedSandboxFrame, windowOccupiesSpace } from './finalization-policy.mjs';
 import { selectorResult,assertWindowCensus,WINDOWS_CHANGED } from './window-policy.mjs';
 import { geometryMatches } from './state-engine.mjs';
 import { geometryForSpace } from './grid-geometry.mjs';
@@ -129,7 +129,7 @@ async function resizeWithFocusRetry({ before, resolve, apply, query, discover, m
   }
 }
 
-export async function executePinnedWorkspace(plan,workspaceId,{discover,mutate,retryResize,createdSpaces={},registerCreated=async()=>{}}) {
+export async function executePinnedWorkspace(plan,workspaceId,{discover,mutate,retryResize,retainSandboxGeometry,createdSpaces={},registerCreated=async()=>{}}) {
   const query=discover;
   const byId=plan.workspaces.filter(w=>w.workspaceId===workspaceId);
   const matches=byId.length?byId:plan.workspaces.filter(w=>w.runtimeId===workspaceId);
@@ -222,10 +222,19 @@ export async function executePinnedWorkspace(plan,workspaceId,{discover,mutate,r
                 before = resolve(await discover());
               }
             }
-            await resizeWithFocusRetry({
-              before, resolve, apply, query, discover, mutate,
-              retry:retryResize, keepFocus:keepResizeFocus
-            }, action.focusRetry === 'hidden_space_once' && Boolean(retryResize));
+            try {
+              await resizeWithFocusRetry({
+                before, resolve, apply, query, discover, mutate,
+                retry:retryResize, keepFocus:keepResizeFocus
+              }, action.focusRetry === 'hidden_space_once' && Boolean(retryResize));
+            } catch (error) {
+              if (workspace.workspaceId !== '__sandbox' || op !== '--grid' || !retainSandboxGeometry
+                || error.code !== 'SPACEWRIGHT_GEOMETRY_PENDING') throw error;
+              const { space, display, window } = resolve(await discover());
+              if (space.layout !== 'float' || !hasVerifiedSandboxFrame(window, display)) throw error;
+              await retainSandboxGeometry({ identity: expected, spaceUuid: space.uuid,
+                displayUuid: display.uuid, frame: window.frame });
+            }
             beforeCommand = null;
           }
         }

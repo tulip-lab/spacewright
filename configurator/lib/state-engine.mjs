@@ -4,7 +4,8 @@ import { executionStepsFor } from './plan-backend.mjs';
 import { DEFAULT_BUDGETS } from './execution-coordinator.mjs';
 import { fitGroups, fittedFrame, frameFits, frameOverlap, overlapAllowed, roleGrid } from './layout-policy.mjs';
 import { compileLayout,remapTallLayout,configuredWindows as windowsForVariant } from './config-v2.mjs';
-import { cleanupCandidates, sandboxWorkspace, variantLabels,windowOccupiesSpace } from './finalization-policy.mjs';
+import { cleanupCandidates, hasVerifiedSandboxFrame, sandboxWorkspace, variantLabels,windowOccupiesSpace } from './finalization-policy.mjs';
+import { sameWindowIdentity } from './recovery.mjs';
 import { nativeOutlookLayout, optionalAxRecoveryWindows, preparationsFor } from './adapter-preparation.mjs';
 import { geometryForSpace, gridFrame } from './grid-geometry.mjs';
 import { currentDisplayBindings } from './config-v3.mjs';
@@ -534,7 +535,17 @@ export function compareState(snapshot, desired, machine = {}, options = {}) {
         if (targetSpace && window.space !== targetSpace.index) drifts.push(drift('window_on_wrong_space', 'change', workspace, { role: desiredWindow.role, windowId: window.id, actualSpace: window.space, expectedSpaceUuid: targetSpace.uuid }));
         if (layout && geometry.comparable && geometry.expected) plannedRegions.push({ role: desiredWindow.role, windowId: window.id, frame: geometry.expected });
         if (layout && !geometry.comparable) drifts.push(drift('window_geometry_uncomparable', 'blocker', workspace, {windowId:window.id,role:desiredWindow.role}));
-        if (geometry?.comparable && (!geometry.matches || !targetSpace)) drifts.push(drift('window_geometry_mismatch', 'change', workspace, { role: desiredWindow.role, windowId: window.id, grid, expectedGeometry, geometry }));
+        if (geometry?.comparable && (!geometry.matches || !targetSpace)) {
+          const retained = workspace.workspaceId === '__sandbox' && targetSpace?.index === window.space
+            && targetSpace.layout === 'float' && hasVerifiedSandboxFrame(window, display)
+            && options.sandboxGeometryRetained?.some(item => item.spaceUuid === targetSpace.uuid
+              && item.displayUuid === display.uuid && sameWindowIdentity(item.identity, window)
+              && ['x', 'y', 'w', 'h'].every(key => item.frame[key] === window.frame[key]));
+          drifts.push(retained
+            ? drift('sandbox_geometry_retained', 'warning', workspace, { role: desiredWindow.role, windowId: window.id,
+              message: `Sandbox: ${window.app} kept its current size after the grid resize did not take effect` })
+            : drift('window_geometry_mismatch', 'change', workspace, { role: desiredWindow.role, windowId: window.id, grid, expectedGeometry, geometry }));
+        }
       }
     }
     for (let i = 0; i < plannedRegions.length; i++) for (let j = i + 1; j < plannedRegions.length; j++) {
@@ -727,7 +738,7 @@ export function layoutIssues(comparison) {
     } else if (drift.code === 'window_layout_fallback') {
       issue = { workspaceId: drift.workspaceId, kind: 'fallback', role: drift.role,
         message: `${location}: ${drift.role} uses its fallback region` };
-    } else if (['window_group_does_not_fit', 'window_region_too_small', 'outlook_layout_held', 'untitled_support_window_retained'].includes(drift.code)) {
+    } else if (['window_group_does_not_fit', 'window_region_too_small', 'outlook_layout_held', 'untitled_support_window_retained', 'sandbox_geometry_retained'].includes(drift.code)) {
       issue = { workspaceId: drift.workspaceId, kind: 'skipped', role: drift.role, message: drift.message };
     } else if (['optional_windows_unavailable', 'outlook_window_unavailable', 'window_match_ambiguous'].includes(drift.code)) {
       issue = { workspaceId: drift.workspaceId, kind: 'skipped', role: drift.role,

@@ -101,6 +101,14 @@ export function sandboxWorkspace(snapshot, desired, runtime, selectedIds, { sand
     layout: collectOnly ? [] : desired.target.mode === 'tall' ? remapTallLayout(layout, runtime.settings?.tallTopPercent ?? 50) : layout};
 }
 
+export function hasVerifiedSandboxFrame(window, display) {
+  const frame = window.frame;
+  const bounds = display?.frame;
+  return Boolean(window.frameVerified && bounds && window.display === display.index
+    && frame.w > 0 && frame.h > 0 && frame.x >= bounds.x && frame.y >= bounds.y
+    && frame.x + frame.w <= bounds.x + bounds.w && frame.y + frame.h <= bounds.y + bounds.h);
+}
+
 export function windowOccupiesSpace(window, knownGhostApps = []) {
   if (window.sticky) return false;
   const emptyNonmovableShell = !window.title && !window.role && !window.subrole && !window.movable;
