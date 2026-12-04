@@ -6,7 +6,7 @@ import { fitGroups, fittedFrame, frameFits, frameOverlap, overlapAllowed, roleGr
 import { compileLayout,remapTallLayout,configuredWindows as windowsForVariant } from './config-v2.mjs';
 import { cleanupCandidates, hasVerifiedSandboxFrame, sandboxWorkspace, variantLabels,windowOccupiesSpace } from './finalization-policy.mjs';
 import { sameWindowIdentity } from './recovery.mjs';
-import { nativeOutlookLayout, optionalAxRecoveryWindows, preparationsFor } from './adapter-preparation.mjs';
+import { nativeOutlookLayout, optionalAxRecoveryWindows, preparationsFor, unavailableSupportWindows } from './adapter-preparation.mjs';
 import { geometryForSpace, gridFrame } from './grid-geometry.mjs';
 import { currentDisplayBindings } from './config-v3.mjs';
 
@@ -335,7 +335,17 @@ export function compareState(snapshot, desired, machine = {}, options = {}) {
   }
   const activeWorkspaces = desired.workspaces.filter((workspace) => {
     const active = workspaceIsActive(snapshot, workspace);
-    if (!active) drifts.push(drift('workspace_inactive', 'warning', workspace, { reason: 'primary_window_missing' }));
+    if (!active) {
+      const watched = workspace.windows.find(role => role.role === workspace.activation?.role);
+      const unavailable = unavailableSupportWindows(snapshot, workspace, watched);
+      drifts.push(drift('workspace_inactive', 'warning', workspace, { reason: unavailable.length ? 'window_ax_reference_missing' : 'primary_window_missing' }));
+      if (unavailable.length) {
+        drifts.push(drift('dia_window_unavailable', desired.target.kind === 'workspace' ? 'blocker' : 'warning', workspace, {
+          role: watched.role, windowIds: unavailable.map(window => window.id),
+          message: `GTD Support: yabai cannot access ${unavailable.length} Dia window(s). Run spacewright repair-yabai to recover window references.`
+        }));
+      }
+    }
     return active;
   });
   const owners = finalWindowOwners(activeWorkspaces, desired.contextualApps || []);
@@ -651,7 +661,8 @@ export function buildExecutionPlan(snapshot, desired, comparison, options = {}) 
     sideEffects: ['restart_yabai', 'restore_space_labels_and_settings', 'rediscover_and_replan']
   } : null;
   for(const preparation of preparations)actions.unshift({...preparation,preparationType:preparation.type,type:'prepare_adapter'});
-  const blockers = comparison.drifts.filter(item=>item.severity==='blocker' && !(item.code==='required_window_missing'
+  const blockers = comparison.drifts.filter(item=>item.severity==='blocker' && !(
+    ['required_window_missing', 'dia_window_unavailable'].includes(item.code)
     && preparations.some(p=>p.workspaceId===item.workspaceId && p.role===item.role || p.roles?.some(r=>r.workspaceId===item.workspaceId && r.role===item.role))));
   if (orchestration.displayProfile && snapshot.displays.some(display => display.ignored)) blockers.push({ code: 'display_profile_with_ignored_display', severity: 'blocker', message: 'Physical display profiles cannot preserve ignored displays; use mode auto.' });
   const directlyAffectedWorkspaceIds = new Set(comparison.drifts.filter((item) => item.severity === 'change' && item.workspaceId && !item.code.startsWith('opposite_')).map((item) => item.workspaceId));
@@ -738,7 +749,7 @@ export function layoutIssues(comparison) {
     } else if (drift.code === 'window_layout_fallback') {
       issue = { workspaceId: drift.workspaceId, kind: 'fallback', role: drift.role,
         message: `${location}: ${drift.role} uses its fallback region` };
-    } else if (['window_group_does_not_fit', 'window_region_too_small', 'outlook_layout_held', 'untitled_support_window_retained', 'sandbox_geometry_retained'].includes(drift.code)) {
+    } else if (['window_group_does_not_fit', 'window_region_too_small', 'outlook_layout_held', 'untitled_support_window_retained', 'sandbox_geometry_retained', 'dia_window_unavailable'].includes(drift.code)) {
       issue = { workspaceId: drift.workspaceId, kind: 'skipped', role: drift.role, message: drift.message };
     } else if (['optional_windows_unavailable', 'outlook_window_unavailable', 'window_match_ambiguous'].includes(drift.code)) {
       issue = { workspaceId: drift.workspaceId, kind: 'skipped', role: drift.role,
