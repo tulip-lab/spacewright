@@ -5,6 +5,16 @@ set -l package_root (path dirname (path dirname $executable_file))
 source "$package_root/conf.d/spacewright.fish"
 or exit 1
 
+function __spacewright_shortcut_setup --inherit-variable package_root
+    set -l target $argv[1]
+    set -l options
+    for flag in --dry-run --json
+        contains -- $flag $argv[2..-1]; and set -a options $flag
+    end
+    command node "$package_root/configurator/setup-cli.mjs" shortcut "$target" \
+        "--config-root=$SPACEWRIGHT_CONFIG_ROOT" "--state-root=$SPACEWRIGHT_STATE_ROOT" $options
+end
+
 set -l command_name $argv[1]
 if test -n "$command_name"
     set -e argv[1]
@@ -156,19 +166,15 @@ switch "$command_name"
         set -l transition_args --mode-transition
         set -l controller_args
         if test "$mode" = auto
-            set -l setup_state (command node "$package_root/configurator/setup-cli.mjs" status "--config-root=$SPACEWRIGHT_CONFIG_ROOT" "--state-root=$SPACEWRIGHT_STATE_ROOT" | string collect)
-            or exit 1
-            if test (printf '%s\n' "$setup_state" | jq -r '.ready') != true
-                echo 'spacewright: confirm the current hardware/display setup with spacewright configure --view=hardware' >&2
-                if not contains -- --dry-run $argv
-                    command node "$package_root/configurator/setup-cli.mjs" show "--config-root=$SPACEWRIGHT_CONFIG_ROOT" "--state-root=$SPACEWRIGHT_STATE_ROOT"
-                end
+            set -l setup_state (__spacewright_shortcut_setup mode:auto $argv[2..-1])
+            or begin
+                set -q setup_state[1]; and printf '%s\n' $setup_state
                 exit 1
             end
-            set mode (printf '%s\n' "$setup_state" | jq -r '.compatibilityMode')
-            set -l setup_id (printf '%s\n' "$setup_state" | jq -r '.confirmedSetup')
-            set -l profile_id (printf '%s\n' "$setup_state" | jq -r '.hardwareSelection.id')
-            set -l topology_key (printf '%s\n' "$setup_state" | jq -r '.topologyKey')
+            set mode (printf '%s\n' $setup_state | jq -r '.compatibilityMode')
+            set -l setup_id (printf '%s\n' $setup_state | jq -r '.confirmedSetup')
+            set -l profile_id (printf '%s\n' $setup_state | jq -r '.hardwareSelection.id')
+            set -l topology_key (printf '%s\n' $setup_state | jq -r '.topologyKey')
             set transition_args "--expected-setup=$setup_id" "--expected-hardware-profile=$profile_id" "--expected-topology=$topology_key"
             set controller_args "--current-setup=$setup_id" "--hardware-profile=$profile_id" "--current-topology=$topology_key"
         end
@@ -198,22 +204,15 @@ switch "$command_name"
         set -l plan_args
         if test -r "$SPACEWRIGHT_CONFIG_ROOT/config.v3.json"; and not contains -- "$mode" solo wide tall
             set preview_options $argv[2..-1]
-            set -l setup_command status
-            set -l activation (command node "$package_root/configurator/setup-cli.mjs" "$setup_command" \
-                    "--config-root=$SPACEWRIGHT_CONFIG_ROOT" \
-                    "--state-root=$SPACEWRIGHT_STATE_ROOT")
-            or exit 1
-            if test "$setup_command" = status; and test (printf '%s\n' "$activation" | jq -r '.ready') != true
-                echo 'spacewright: current hardware/display setup has not been confirmed' >&2
-                if not contains -- --dry-run $argv
-                    command node "$package_root/configurator/setup-cli.mjs" show "--config-root=$SPACEWRIGHT_CONFIG_ROOT" "--state-root=$SPACEWRIGHT_STATE_ROOT"
-                end
+            set -l activation (__spacewright_shortcut_setup "workspace:$workspace_id" $preview_options)
+            or begin
+                set -q activation[1]; and printf '%s\n' $activation
                 exit 1
             end
-            set mode (printf '%s\n' "$activation" | jq -r '.compatibilityMode')
-            set -l setup_id (printf '%s\n' "$activation" | jq -r '.confirmedSetup')
-            set -l profile_id (printf '%s\n' "$activation" | jq -r '.hardwareSelection.id')
-            set -l topology_key (printf '%s\n' "$activation" | jq -r '.topologyKey')
+            set mode (printf '%s\n' $activation | jq -r '.compatibilityMode')
+            set -l setup_id (printf '%s\n' $activation | jq -r '.confirmedSetup')
+            set -l profile_id (printf '%s\n' $activation | jq -r '.hardwareSelection.id')
+            set -l topology_key (printf '%s\n' $activation | jq -r '.topologyKey')
             set controller_args "--current-setup=$setup_id" "--hardware-profile=$profile_id" "--current-topology=$topology_key"
             set plan_args "--expected-setup=$setup_id" "--expected-hardware-profile=$profile_id" "--expected-topology=$topology_key"
         end
@@ -462,6 +461,8 @@ switch "$command_name"
             '  apply TARGET [MODE]      execute a live plan; --dry-run only previews' \
             '  recover RUN_ID           restore matched windows; --dry-run only previews' \
             '  repair-yabai [--dry-run] safely restart yabai; --resume=ID restores a checkpoint' \
+            '    --save-checkpoint     save verified Space labels without changing the desktop' \
+            '    --unresponsive        explicitly restart a timed-out yabai and restore verified Space labels' \
             '  mode auto                arrange the current confirmed setup; keep display geometry' \
             '  mode solo|wide|tall      deliberately switch display and workspace with progress feedback' \
             '  workspace ID [MODE]      arrange one workspace; v3 resolves configuration automatically' \

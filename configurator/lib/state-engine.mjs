@@ -441,7 +441,11 @@ export function compareState(snapshot, desired, machine = {}, options = {}) {
           drifts.push(drift('outlook_window_unavailable','warning',workspace,{role:desiredWindow.role,
             message:'Microsoft Outlook has no window that yabai can control'}));
         }
-        drifts.push(drift(desiredWindow.required ? 'required_window_missing' : 'optional_window_missing', desiredWindow.required ? 'blocker' : 'warning', workspace, { role: desiredWindow.role, appKey: desiredWindow.appKey }));
+        const rejectedReasons = [...new Set(match.rejected.flatMap(({ reasons }) => reasons))].sort();
+        drifts.push(drift(desiredWindow.required ? 'required_window_missing' : 'optional_window_missing', desiredWindow.required ? 'blocker' : 'warning', workspace, {
+          role: desiredWindow.role, appKey: desiredWindow.appKey,
+          ...(desiredWindow.required && rejectedReasons.length ? { rejectedReasons } : {})
+        }));
         continue;
       }
       for (const window of selected) usedWindowIds.add(window.id);
@@ -842,7 +846,11 @@ export function targetPreconditions(snapshot, desired, comparison) {
     configDigest: desired.configDigest,
     displays: snapshot.displays.filter((d) => !d.ignored && (destructive || displayRoles.has(d.role))).map(({ focused, spaces, ...d }) => d),
     spaces: snapshot.spaces.filter((s) => !s.ignoredDisplay && (destructive || labels.has(s.label) || s.windows.some((id) => selected.has(id)))).map(({ focused, visible, ...s }) => ({...s,windows:s.windows.filter(id=>censusIds.has(id))})),
-    windows: windows.filter((w) => destructive || relevantApps.has(w.app)).map((w) => ({ ...w, title: desired.workspaces.some((ws) => ws.windows.some((r) => r.appNames.includes(w.app) && (r.selector?.non_empty_title || r.selector?.title_include || r.selector?.title_exclude))) ? w.title : undefined, frame: selected.has(w.id) ? w.frame : undefined })),
+    // Candidate membership and selected identities capture the effect of title
+    // rules. Keep raw titles in discovery, where they remain diagnostic.
+    windows: windows.filter((w) => destructive || relevantApps.has(w.app)).map(({ title, frame, ...window }) => ({
+      ...window, frame: selected.has(window.id) ? frame : undefined
+    })),
     completeness: snapshot.completeness || 'complete',
     matches: comparison.matches.map(({ rejected, ...m }) => m)
   };

@@ -12,7 +12,7 @@ import { compileV2, validateV2 } from './lib/config-v2.mjs';
 import { describeDisplays, resolveV3, topologyKey, validateV3, resolveModeTransition } from './lib/config-v3.mjs';
 import { restoreWindow, sameWindowIdentity,recoveryCandidates } from './lib/recovery.mjs';
 import { buildIdentity, hash, stableRead } from './lib/config-store.mjs';
-import { discoverState } from './lib/discovery.mjs';
+import { discoverFocusState, discoverState } from './lib/discovery.mjs';
 import { acquireExecution, runBounded, sleep, assertExecutionAllowed } from './lib/execution-coordinator.mjs';
 import { durableJson, operationRecords, journalMutation } from './lib/operation-journal.mjs';
 import { consumeBudget } from './lib/execution-budget.mjs';
@@ -20,7 +20,8 @@ import { detectMacHardware } from './lib/hardware-detection.mjs';
 import { planDesktop } from './lib/live-plan.mjs';
 import { assertReplanSelections, WINDOWS_CHANGED, WINDOWS_CHANGED_EXIT } from './lib/window-policy.mjs';
 import { assertWorkspaceSpaceContinuity } from './lib/finalization-policy.mjs';
-import { recoverYabai, recoveryPreview } from './lib/yabai-recovery.mjs';
+import { assertYabaiUnresponsive, createLabelCheckpoint, labelRecoveryPreview, recoverUnresponsiveYabai,
+  recoverYabai, recoveryPreview } from './lib/yabai-recovery.mjs';
 import { AX_UNAVAILABLE_EXIT, optionalAxRecoveryWindows } from './lib/adapter-preparation.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -36,6 +37,7 @@ const stateRoot = resolve(flags['state-root'] || process.env.SPACEWRIGHT_STATE_R
 const v2ConfigFile = join(configRoot, 'config.v2.json');
 const v3ConfigFile = join(configRoot, 'config.v3.json');
 const machineFile = join(stateRoot, 'machine.json');
+const labelCheckpointFile = join(stateRoot, 'yabai-label-checkpoint.json');
 const executable = join(packageRoot, 'bin', 'spacewright');
 
 async function readJson(path, fallback) {
@@ -70,6 +72,7 @@ async function context(target) {
   const validation = portableConfig.version === 3 ? validateV3(portableConfig) : validateV2(portableConfig);
   if (!validation.valid) throw new Error(`configuration is invalid:\n${validation.errors.join('\n')}`);
   if (portableConfig.version === 3) {
+    assertExpectedTopology(snapshot, machine);
     const hardware = await detectMacHardware({deadline:executionDeadline,signal:cancellation.signal});
     const resolution = flags['mode-transition'] ? resolveModeTransition(portableConfig, { machine, hardware, snapshot, mode:target.mode }) : resolveV3(portableConfig, { machine, hardware, snapshot });
     if (flags['expected-setup'] && (resolution.setupId !== flags['expected-setup'] || resolution.hardwareProfileId !== flags['expected-hardware-profile'])) throw new Error('current display setup changed; invoke the shortcut again to replan');
@@ -91,7 +94,9 @@ function parseTarget(values = positional) {
 }
 
 function assertExpectedTopology(snapshot, machine) {
-  if (flags['expected-topology'] && topologyKey(describeDisplays(snapshot, machine)) !== flags['expected-topology']) {
+  if (!flags['expected-topology']) return;
+  if (snapshot.unavailable || snapshot.missingQueries?.includes('displays')) throw new Error(snapshot.message || 'display discovery is unavailable');
+  if (topologyKey(describeDisplays(snapshot, machine)) !== flags['expected-topology']) {
     throw new Error('current display setup changed; invoke the shortcut again to replan');
   }
 }
@@ -134,7 +139,7 @@ function printPlan(plan, comparison) {
   console.log(`target=${plan.target.kind}:${plan.target.id}:${plan.target.mode}`);
   console.log(`snapshot=${plan.snapshotId}`);
   console.log(`status=${plan.executable ? 'executable' : 'blocked'} ${summarizeComparison(comparison)}`);
-  for (const blocker of plan.blockers) console.log(`BLOCK   ${blocker.code} ${blocker.workspaceId || ''} ${blocker.role || ''}`.trimEnd());
+  for (const blocker of plan.blockers) console.log(`BLOCK   ${describeBlocker(blocker)}`);
   for (const warning of plan.warnings) console.log(`WARN    ${warning.code} ${warning.workspaceId || ''} ${warning.role || warning.roles?.join(' / ') || ''}`.trimEnd());
   if (plan.optionalAxRecovery) {
     const apps = plan.optionalAxRecovery.windows.map(window => window.app).join(', ');
@@ -151,6 +156,13 @@ function printPlan(plan, comparison) {
     console.log(`${String(index + 1).padStart(2, '0')}      ${action.type} ${subject} ${action.role || ''}`.trimEnd() + retry);
   }
   for (const step of plan.executionSteps || []) console.log(`RUN     spacewright ${step.command.join(' ')}`);
+}
+
+function describeBlocker(blocker) {
+  if (blocker.message) return blocker.message;
+  const subject = [blocker.workspaceId, blocker.role, blocker.appKey].filter(Boolean).join('/');
+  const reasons = blocker.rejectedReasons?.length ? ` (${blocker.rejectedReasons.join(', ')})` : '';
+  return `${blocker.code}${subject ? ` ${subject}` : ''}${reasons}`;
 }
 
 let executionLease = null;
@@ -270,7 +282,7 @@ async function sampleReplan(target, initial, effects, { allowPreparation = false
     assertLayoutContext(initial, snapshot, effects);
     const next = await livePlan(target, frozen, snapshot);
     assertReplanSelections(initial, next);
-    if (!next.plan.executable) throw new Error(`automatic replan is blocked: ${next.plan.blockers.map(item => item.message || item.code).join('; ')}`);
+    if (!next.plan.executable) throw new Error(`automatic replan is blocked: ${next.plan.blockers.map(describeBlocker).join('; ')}`);
     if (!allowPreparation && next.plan.preparations.some(preparation => !preparation.bestEffort)) {
       throw new Error('a required window needs preparation after layout started');
     }
@@ -369,12 +381,44 @@ async function assertNoPendingServiceRecovery() {
   for (const name of names.filter(name=>/^[0-9]+-[a-f0-9]{8}\.json$/.test(name))) {
     const checkpoint = await readJson(join(directory,name),null);
     if (!checkpoint || !['saved','completed'].includes(checkpoint.status)) {
-      throw new Error(`unfinished yabai recovery; restore Space labels and settings before layout: spacewright repair-yabai --resume=${name.slice(0,-5)}`);
+      throw new Error(`unfinished yabai recovery; restore Space metadata before layout: spacewright repair-yabai --resume=${name.slice(0,-5)}`);
     }
   }
 }
 
-async function repairYabai(runId, machine, { resume, expectedSnapshot, shouldRestart, beforeCommand = async () => {} } = {}) {
+async function probeYabai(onChild) {
+  const deadline = Math.min(executionDeadline, Date.now() + 5000);
+  try {
+    return await runBounded('yabai', ['-m', 'query', '--displays'], { deadline, signal: cancellation.signal, onChild });
+  } catch (error) {
+    if (error.code !== 'SPACEWRIGHT_TIMEOUT' || deadline === executionDeadline || cancellation.signal.aborted) throw error;
+    return { code: 124, timedOut: true, stderr: error.message };
+  }
+}
+
+async function readRecoveryConfiguration() {
+  const configFile = existsSync(v3ConfigFile) ? v3ConfigFile : v2ConfigFile;
+  const config = await stableRead(configFile, machineFile);
+  return { ...config, configFile, digest: hash(config.source) };
+}
+
+async function assertRecoveryConfiguration(baseline) {
+  const current = await readRecoveryConfiguration();
+  if (current.configFile !== baseline.configFile || current.digest !== baseline.digest
+    || JSON.stringify(current.machine) !== JSON.stringify(baseline.machine)) {
+    throw new Error('configuration changed during Space label recovery');
+  }
+}
+
+async function rememberLabelCheckpoint(context, snapshot) {
+  let checkpoint;
+  try { checkpoint = createLabelCheckpoint(snapshot, hash(context.source)); }
+  catch { return; } // Topologies with no safe label snapshot cannot seed cold recovery.
+  try { await atomicWrite(labelCheckpointFile, checkpoint); }
+  catch (error) { process.stderr.write(`[WARN] Space label checkpoint unavailable: ${error.message}\n`); }
+}
+
+async function repairYabai(runId, machine, { resume, coldCheckpoint, expectedSnapshot, shouldRestart, beforeCommand = async () => {} } = {}) {
   const checkpointFile = serviceCheckpointFile(resume || runId);
   const saved = resume ? await readJson(checkpointFile, null) : null;
   if (resume && !saved) throw new Error('yabai recovery checkpoint not found');
@@ -385,16 +429,37 @@ async function repairYabai(runId, machine, { resume, expectedSnapshot, shouldRes
       signal:cancellation.signal, onChild:executionLease.trackChild });
   };
   try {
-    const result = await recoverYabai({
-      discover:() => discover(machine), check, resume:saved, expectedSnapshot, shouldRestart,
-      query:async args => { const result = await run(args); if(result.code) throw new Error(result.stderr || 'yabai settings query failed'); return result.stdout; },
+    const operations = {
+      discover: () => discover(machine), check,
       mutate:async (args, intent, verify) => {
         await check();
         return journalMutation({stateRoot,runId,intent:{...intent,arguments:args,attempted:true},run:()=>run(args),verify});
       },
       persist:value => atomicWrite(checkpointFile,value),
       consume:kind => consumeBudget(stateRoot,kind,{env:executionLease.env})
-    });
+    };
+    const cold = coldCheckpoint || (saved?.kind === 'cold_labels' ? saved : null);
+    let result;
+    if (cold) {
+      if (resume && cold.status === 'saved') throw new Error('a cold recovery can only resume after restart was attempted');
+      const baseline = await readRecoveryConfiguration();
+      const coldCheck = async () => {
+        await check();
+        await assertRecoveryConfiguration(baseline);
+      };
+      result = await recoverUnresponsiveYabai({ ...operations, checkpoint: cold, configDigest: baseline.digest, check: coldCheck,
+        discover: () => discover(baseline.machine),
+        discoverSpaces: () => discoverFocusState(baseline.machine, {
+          deadline: Math.min(executionDeadline, Date.now() + 3000), signal: cancellation.signal
+        }),
+        probe: async () => { await coldCheck(); return probeYabai(executionLease.trackChild); },
+        mutate: async (...args) => { await coldCheck(); return operations.mutate(...args); }
+      });
+    } else {
+      result = await recoverYabai({ ...operations, resume: saved, expectedSnapshot, shouldRestart,
+        query:async args => { const result = await run(args); if(result.code) throw new Error(result.stderr || 'yabai settings query failed'); return result.stdout; }
+      });
+    }
     return result && { status:'completed', checkpointId:resume || runId, checkpoint:checkpointFile, ...result };
   } catch (error) {
     if (existsSync(checkpointFile)) error.message += ` Recovery checkpoint: ${checkpointFile}; after resolving the cause, run spacewright repair-yabai --resume=${resume || runId}.`;
@@ -442,10 +507,11 @@ async function applyPlan(target) {
       await atomicWrite(journalFile,journal);
       return { stale: true, status: 'stale', exitCode: 75, expected, actual: { planId: initial.plan.planId, configDigest: initial.plan.configDigest, snapshotId: initial.snapshot.snapshotId }, plan: initial.plan, comparison: initial.comparison };
     }
-    if (!initial.plan.executable) throw new Error(`plan ${initial.plan.planId} is blocked: ${initial.plan.blockers.map((item) => item.code).join(', ')}`);
+    if (!initial.plan.executable) throw new Error(`plan ${initial.plan.planId} is blocked: ${initial.plan.blockers.map(describeBlocker).join(', ')}`);
     if (!initial.plan.actions.length) {
       journal.status='completed';journal.finishedAt=new Date().toISOString();journal.plan=initial.plan;journal.after=initial.snapshot;journal.verification=initial.comparison;
       await atomicWrite(journalFile,journal);
+      await rememberLabelCheckpoint(initial, initial.snapshot);
       return { noop: true, plan: initial.plan, comparison: initial.comparison };
     }
     journal = {
@@ -580,7 +646,11 @@ async function applyPlan(target) {
       for(const preparation of preparations.filter(p=>p.bestEffort)) initial.attemptedOptionalWindows.add(`${preparation.workspaceId}:${preparation.role}:${preparation.type}`);
       await assertSavedConfiguration(initial);
       const next=await livePlan(target,initial,observed);
-      if(!next.plan.executable)throw new Error(next.plan.blockers.map(blocker=>blocker.message || blocker.code).join('; '));
+      if(!next.plan.executable)throw new Error(next.plan.blockers.map(describeBlocker).join('; '));
+      for (const preparation of preparations.filter(item => item.verifyOriginalSelection)) {
+        const match = next.plan.selectedWindows.find(window => window.workspaceId === preparation.workspaceId && window.role === preparation.role);
+        if (!sameWindowIdentity(preparation.window, match)) throw new Error('Thunderbird primary window changed during title observation; invoke Auto again');
+      }
       if(!recovery && next.plan.preparations.some(p=>!p.bestEffort)
         && (!observing || next.plan.preparations.some(p=>p.type==='observe_space' && !p.bestEffort)))
         throw new Error('adapter preparation did not satisfy layout prerequisites');
@@ -630,6 +700,7 @@ async function applyPlan(target) {
         : `layout verification did not converge: ${journal.verification.drifts.filter(d=>d.severity!=='warning').map(d=>d.code).join(', ')}`);
     journal.finishedAt = new Date().toISOString();
     await atomicWrite(journalFile, journal);
+    if (journal.status === 'completed') await rememberLabelCheckpoint(initial, journal.after);
     return { runId, status: journal.status, exitCode: journal.exitCode, error:journal.error, plan: initial.plan, verification: journal.verification, journal: journalFile };
   } catch (error) {
     const status = error.code === 'SPACEWRIGHT_CANCELLED' ? 'cancelled' : error.code === 'SPACEWRIGHT_TIMEOUT' ? 'timed_out' : 'failed';
@@ -797,19 +868,62 @@ async function main() {
     return;
   }
   if (command === 'repair-yabai') {
+    const cold = flags.unresponsive === true;
+    const save = flags['save-checkpoint'] === true;
+    const allowed = new Set(['package-root', 'config-root', 'state-root', 'timeout-seconds', 'json', 'dry-run', 'resume', 'unresponsive', 'save-checkpoint']);
+    const unknown = Object.keys(flags).find(flag => !allowed.has(flag));
+    if (unknown) throw new Error(`unknown repair-yabai option: --${unknown}`);
+    if (positional.length || ['unresponsive', 'save-checkpoint', 'dry-run'].some(flag => Object.hasOwn(flags, flag) && flags[flag] !== true)
+      || (Object.hasOwn(flags, 'resume') && !/^[0-9]+-[a-f0-9]{8}$/.test(flags.resume))
+      || [cold, save, Boolean(flags.resume)].filter(Boolean).length > 1) {
+      throw new Error('use one repair-yabai action: --unresponsive, --save-checkpoint or --resume=ID');
+    }
     const machine = await readJson(machineFile, {version:1,displayBindings:{}});
+    const saveCheckpoint = async () => {
+      const baseline = await readRecoveryConfiguration();
+      const validation = baseline.configFile === v3ConfigFile ? validateV3(baseline.config) : validateV2(baseline.config);
+      if (!validation.valid) throw new Error(`configuration is invalid:\n${validation.errors.join('\n')}`);
+      const checkpoint = createLabelCheckpoint(await discover(baseline.machine), baseline.digest);
+      await assertRecoveryConfiguration(baseline);
+      if (!flags['dry-run']) await atomicWrite(labelCheckpointFile, checkpoint);
+      const preview = labelRecoveryPreview(checkpoint, baseline.digest);
+      print({ action: 'save_space_label_checkpoint', path: labelCheckpointFile, capturedAt: preview.capturedAt,
+        spaces: preview.spaces, dryRun: Boolean(flags['dry-run']), mutates: !flags['dry-run'], desktopMutates: false });
+    };
     if (flags['dry-run']) {
       if (flags.resume) {
         const path = serviceCheckpointFile(flags.resume);
         const checkpoint = await readJson(path,null);
         if (!checkpoint) throw new Error('yabai recovery checkpoint not found');
-        print({dryRun:true,mutates:false,action:'restore_yabai_checkpoint',checkpoint:path,spaces:checkpoint.spaces});
+        if (checkpoint.kind === 'cold_labels') {
+          if (checkpoint.status === 'saved') throw new Error('a cold recovery can only resume after restart was attempted');
+          const { spaces, capturedAt } = labelRecoveryPreview(checkpoint, (await readRecoveryConfiguration()).digest);
+          print({ dryRun: true, mutates: false, action: 'restore_yabai_checkpoint', checkpoint: path, spaces, capturedAt,
+            sideEffects: ['restore_verified_space_labels'] });
+        } else print({ dryRun: true, mutates: false, action: 'restore_yabai_checkpoint', checkpoint: path, spaces: checkpoint.spaces });
+      } else if (save) {
+        await assertNoPendingServiceRecovery();
+        await saveCheckpoint();
+      }
+      else if (cold) {
+        await assertNoPendingServiceRecovery();
+        const preview = labelRecoveryPreview(await readJson(labelCheckpointFile, null), (await readRecoveryConfiguration()).digest);
+        assertYabaiUnresponsive(await probeYabai());
+        print(preview);
       } else print(recoveryPreview(await discover(machine)));
       return;
     }
     const runId = `${Date.now()}-${randomBytes(4).toString('hex')}`;
     const release = await acquireLock(runId);
-    try { if(!flags.resume)await assertNoPendingServiceRecovery(); print(await repairYabai(runId,machine,{resume:flags.resume})); }
+    try {
+      if (!flags.resume) await assertNoPendingServiceRecovery();
+      if (save) await saveCheckpoint();
+      else {
+        const coldCheckpoint = cold ? await readJson(labelCheckpointFile, null) : undefined;
+        if (cold && !coldCheckpoint) throw new Error('no verified Space label checkpoint; save one while yabai is responsive');
+        print(await repairYabai(runId, machine, { resume: flags.resume, coldCheckpoint }));
+      }
+    }
     finally { await release(); }
     return;
   }
@@ -824,7 +938,7 @@ async function main() {
     '  event wake [--dry-run]                   deliver a wake event to the configurator',
     '  apply <target> [mode] [--dry-run]        execute, verify, and journal a plan',
     '  recover <run-id> [--dry-run]             best-effort restore window Spaces and frames',
-    '  repair-yabai [--dry-run] [--resume=ID]   recover yabai references with UUID-preserved Spaces'
+    '  repair-yabai [--dry-run] [--resume=ID|--unresponsive|--save-checkpoint]   recover yabai or save verified Space labels'
   ].join('\n'));
 }
 

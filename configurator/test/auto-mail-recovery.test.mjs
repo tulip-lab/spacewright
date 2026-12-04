@@ -99,6 +99,39 @@ test('a missing required Outlook window still blocks layout', () => {
   assert.ok(plan.blockers.some(b => b.code === 'required_window_missing' && b.role === 'helper'));
 });
 
+test('a unique Thunderbird with a stale title gets one guarded observation without accepting compose windows', async () => {
+  const { snapshot, desired } = mailPlan({ noOutlookWindow: true });
+  const [workspace] = desired.workspaces;
+  const [role] = workspace.windows;
+  Object.assign(role, { appKey: 'thunderbird', appNames: ['Thunderbird'],
+    selector: { title_include: ' - ', title_exclude: 'Write:', resizable: true } });
+  const thunderbird = { ...snapshot.windows[0], app: 'Thunderbird', processFingerprint: 'mail-process',
+    role: 'AXWindow', subrole: 'AXStandardWindow', title: 'Thunderbird' };
+  const at = (title, extra = []) => ({ ...snapshot, windows: [{ ...thunderbird, title }, ...extra] });
+  const planFor = (current, attemptedOptionalWindows) => buildExecutionPlan(current, desired,
+    compareState(current, desired, machine), { attemptedOptionalWindows });
+  const current = at('Thunderbird');
+  const plan = planFor(current);
+  const [observation] = plan.preparations;
+  assert.equal(plan.executable, true);
+  assert.equal(observation.verifyOriginalSelection, true);
+  assert.equal(observation.window.id, thunderbird.id);
+  assert.equal(observation.fallback, undefined);
+  const verify = next => verifyPreparation(observation, { discover: async () => next, poll: async () => {}, delay: async () => {} });
+  assert.equal((await verify(at('Inbox - Local Folders'))).after[0].id, thunderbird.id);
+  assert.equal((await verify(at('Thunderbird', [{ ...thunderbird, id: 21, title: 'Inbox - Local Folders' }]))).outcome, 'optional_unavailable');
+  const exhausted = planFor(current, new Set(['coding:primary:observe_space']));
+  assert.equal(exhausted.executable, false);
+  assert.deepEqual(exhausted.blockers[0].rejectedReasons, ['title_missing_required_text']);
+  assert.equal(planFor(at('Write: draft')).preparations.length, 0);
+  assert.equal(planFor(at('Thunderbird', [{ ...thunderbird, id: 21 }])).preparations.length, 0);
+  const inbox = planFor(at('Inbox - Local Folders'));
+  const sent = planFor(at('Sent - Local Folders'));
+  assert.deepEqual(inbox.selectedWindows, sent.selectedWindows);
+  assert.deepEqual(inbox.actions, sent.actions);
+  assert.equal(inbox.planId, sent.planId);
+});
+
 test('batched process identity matches individual verification and excludes missing processes', async () => {
   const identities = await processIdentities([process.pid, process.pid, 2147483647]);
   assert.equal(identities.get(process.pid), await processIdentity(process.pid));
