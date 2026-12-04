@@ -59,7 +59,13 @@ try {
       process.stderr.write(`[MUTATION] ${JSON.stringify({...intent,attempted:true,status:'verified_success'})}\n`);
       return result;
     };
-    const dependencies={discover,discoverFocus,mutate,retryResize:()=>consumeBudget(stateRoot,'commandRetry'),createdSpaces,registerCreated:spaces=>durableJson(createdFile,spaces)};
+    const retainSandboxGeometry = async receipt => {
+      await assertExecutionAllowed(stateRoot);
+      await durableJson(join(operationRoot(stateRoot, operationRunId), `sandbox-geometry-${receipt.identity.id}.json`),
+        { type: 'sandbox_geometry_retained', ...receipt });
+    };
+    const dependencies={discover,discoverFocus,mutate,retryResize:()=>consumeBudget(stateRoot,'commandRetry'),
+      retainSandboxGeometry,createdSpaces,registerCreated:spaces=>durableJson(createdFile,spaces)};
     if(action==='prepare-operation') {
       let preparation=envelope.plan.preparations[Number(executable)];
       if(!preparation)throw new Error('adapter preparation outside plan');

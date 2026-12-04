@@ -661,6 +661,7 @@ async function applyPlan(target) {
     }
     journal.phase = 'layout';
     journal.exitCode = await runLayout(initial, journal, journalFile, 0, refreshWindows && !automaticReplanUsed);
+    initial.sandboxGeometryRetained = journal.operations?.filter(item => item.type === 'sandbox_geometry_retained');
     assertNotCancelled();
     if (journal.exitCode === 0) journal.phase = 'verification';
     let verification = await livePlan(target, initial);
@@ -684,6 +685,7 @@ async function applyPlan(target) {
       journal.phase = 'reconciliation';
       journal.exitCode = await runLayout(next, journal, journalFile, 1, false);
       initial = next;
+      initial.sandboxGeometryRetained = journal.operations?.filter(item => item.type === 'sandbox_geometry_retained');
       verification = await livePlan(target, initial);
       assertNotCancelled();
       journal.after = verification.snapshot;

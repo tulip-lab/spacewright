@@ -242,6 +242,11 @@ consuming per-window resize retries.
 With an external display and Sidecar, Sandbox collects extra windows on the
 external display and preserves their sizes. Sidecar hosts its assigned
 workspaces, and an unknown minimum window size cannot prevent their arrangement.
+On other setups, Sandbox tiles windows when their apps honor the grid. If a
+grid command succeeds but its resize does not take effect, Auto can retain
+that window's verified frame on the destination Space and report a warning.
+The same window must still be on the pinned Space and within the display at
+final verification.
 An unrelated window can open or close while a pinned workspace runs. Each
 layout command resolves its selected window and destination Space again.
 A changed selected identity or ownership invalidates the plan. A window opened

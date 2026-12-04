@@ -81,12 +81,12 @@ if(kind==='query') {
 }
 fs.appendFileSync(process.env.MOCK_LOG,JSON.stringify(args)+'\\n');
 if(data.delay)Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,data.delay);
-if(data.fail || data.failId===Number(args[2])) process.exit(7);
+if(data.fail || data.failId===Number(args[2]) || command==='--grid' && data.failGridId===Number(args[2])) process.exit(7);
 if(kind==='window') {
  const w=data.windows.find(w=>w.id===Number(args[2])); if(!w)process.exit(3);
 if(!data.ineffective && data.ineffectiveWindowId!==w.id && (!data.resizeNeedsFocus || command!=='--grid' || data.spaces.some(s=>s.index===w.space && s['has-focus']))) {
  if(command==='--space') {w.space=Number(args[4]);w.display=data.spaces.find(s=>s.index===w.space).display;}
- if(command==='--grid') {const [rows,cols,x,y,width,height]=args[4].split(':').map(Number); const f=data.displays.find(d=>d.index===w.display).frame; w.frame={x:f.x+f.w*x/cols,y:f.y+f.h*y/rows,w:f.w*width/cols,h:f.h*height/rows};}
+ if(command==='--grid' && data.ineffectiveGridId!==w.id) {const [rows,cols,x,y,width,height]=args[4].split(':').map(Number); const f=data.displays.find(d=>d.index===w.display).frame; w.frame={x:f.x+f.w*x/cols,y:f.y+f.h*y/rows,w:f.w*width/cols,h:f.h*height/rows};}
  if(command==='--grid' && data.lateWindows) {data.windows.push(...data.lateWindows);delete data.lateWindows;}
  if(command==='--move') {const p=args[4].split(':').slice(1).map(Number);w.frame.x=p[0];w.frame.y=p[1];}
  if(command==='--resize') {const p=args[4].split(':').slice(1).map(Number);w.frame.w=p[0];w.frame.h=p[1];}
@@ -834,6 +834,38 @@ test('mode execution creates a recorded Sandbox UUID and converges without colle
   const count=(await f.commands()).length;const again=JSON.parse((await f.cli(['apply','solo','--json'])).stdout);assert.equal(again.noop,true);assert.equal((await f.commands()).length,count);
  }finally{await f.close();}
 });
+for (const scenario of ['verified frame', 'off-screen frame', 'failed command']) {
+  test(`Sandbox grid fallback handles ${scenario}`, async () => {
+    const f = await fixture();
+    try {
+      const frame = { x: scenario === 'off-screen frame' ? -100 : 320, y: 80, w: 750, h: 750 };
+      await f.setData(data => {
+        data.spaces.push({ index: 2, uuid: 'SANDBOX', display: 1, label: 'sandbox_solo', type: 'float' });
+        data.windows.push({ ...data.windows[0], id: 99, app: 'Fixed-size utility', space: 2, frame });
+        data[scenario === 'failed command' ? 'failGridId' : 'ineffectiveGridId'] = 99;
+      });
+      const args = ['apply', 'solo', '--json'];
+      if (scenario !== 'verified frame') {
+        await assert.rejects(f.cli(args), error => {
+          assert.equal(JSON.parse(error.stdout).status, 'failed');
+          return true;
+        });
+        return;
+      }
+      const result = JSON.parse((await f.cli(args)).stdout);
+      assert.equal(result.status, 'completed');
+      assert.ok(result.layoutIssues.some(issue => /Fixed-size utility kept its current size/.test(issue.message)));
+      const journal = JSON.parse(await readFile(result.journal, 'utf8'));
+      const retained = journal.operations.find(operation => operation.type === 'sandbox_geometry_retained');
+      assert.equal(retained.spaceUuid, 'SANDBOX');
+      assert.deepEqual(retained.frame, frame);
+      assert.equal(journal.verification.converged, true);
+      assert.deepEqual(journal.after.windows.find(window => window.id === 99).frame, frame);
+      assert.ok((await f.commands()).some(args => args[2] === '99' && args[3] === '--grid'));
+    } finally { await f.close(); }
+  });
+}
+
 test('workspace execution cleans only its empty opposite UUID and has no global finalization effects',async()=>{
  const f=await fixture();try{
   await f.setData(d=>{
