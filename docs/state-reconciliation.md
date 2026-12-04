@@ -82,6 +82,11 @@ Auto reports the affected optional roles as skipped.
 GTD Support leaves untitled optional Dia windows in place, even when the role
 requires a title. They remain visible to Space-occupancy checks and are
 excluded from Sandbox. Once titled, they can participate in the normal layout.
+If no Dia window is selectable and yabai lacks references to verified Dia
+windows on the same Space and expected display, SpaceWright observes that
+Space once before applying layout. Unavailable Dia windows are reported as
+skipped during Auto. An explicit GTD Support shortcut reports failure if it
+still cannot arrange any of the observed windows.
 For an optional multi-window role with selectable AX windows, those known windows
 can be laid out while other AX-less surfaces produce `optional_windows_unavailable`
 warnings. Required multi-window roles retain bounded AX observation and

@@ -131,6 +131,23 @@ function isUnavailableOptionalWindow(window) {
     && !window.hidden && !window.minimized && !window.sticky && !window.nativeFullscreen;
 }
 
+export function unavailableSupportWindows(snapshot, workspace, role) {
+  if (workspace.runner !== 'gtd_support' || role?.appKey !== 'dia' || role.required) return [];
+  return snapshot.windows.filter(window => role.appNames.includes(window.app) && isUnavailableOptionalWindow(window)
+    && !window.ignoredDisplay && (role.windowId == null || role.windowId === window.id));
+}
+
+function diaSpaceObservation(snapshot, workspace, role, displayUuid) {
+  const windows = unavailableSupportWindows(snapshot, workspace, role);
+  const [first] = windows;
+  if (!first || selectRole(snapshot.windows, role).eligible.length || !windows.every(window =>
+    window.pid > 0 && window.processFingerprint && window.space === first.space && window.pid === first.pid)) return null;
+  const origin = snapshot.spaces.find(space => space.index === first.space && space.layout === 'float' && !space.ignoredDisplay);
+  if (!origin || snapshot.displays.find(display => display.index === origin.display)?.uuid !== displayUuid) return null;
+  const observation = boundedSpaceObservation(snapshot, workspace, role, first);
+  return observation?.returnSpaceUuid ? { ...observation, windows: windows.map(identity) } : null;
+}
+
 export function optionalAxRecoveryWindows(preparations, snapshot) {
   if (snapshot.completeness !== 'complete') return [];
   const apps = new Map();
@@ -159,6 +176,10 @@ export function preparationsFor(snapshot,desired,{attemptedOptionalWindows=new S
   const preparations=[...observations],seen=new Set();
   for(const workspace of desired.workspaces)for(const role of workspace.windows) {
     if(role.ownership!=='independent' && owners.get(role.appKey)!==workspace.workspaceId)continue;
+    if (!attemptedOptionalWindows.has(`${workspace.workspaceId}:${role.role}:observe_space`)) {
+      const observation = diaSpaceObservation(snapshot, workspace, role, displayBindings[workspace.displayRole]);
+      if (observation) preparations.push(observation);
+    }
     // An AX-less Outlook window in the destination can be resized in place.
     // Avoid a focus round-trip and let Outlook verify the exact main window.
     if (workspace.runner==='primary_helper' && role.role==='helper' && role.appKey==='outlook' && !role.required) {
@@ -311,7 +332,9 @@ export async function verifyPreparation(preparation,{discover,poll,check=()=>{},
       const selection = preparation.bestEffort ? selectRole(after.windows, preparation.selection,
         preparation.verifyOriginalSelection ? { targetSpace: space.index } : undefined).selected : [];
       const selectable = !preparation.bestEffort || (preparation.verifyOriginalSelection
-        ? selection.length === 1 && sameWindowIdentity(preparation.window, selection[0]) : selection.length > 0);
+        ? selection.length === 1 && sameWindowIdentity(preparation.window, selection[0])
+        : preparation.selection.appKey === 'dia' ? selection.some(candidate => windows.some(window => sameWindowIdentity(window, candidate)))
+          : selection.length > 0);
       if(space.focused && windows.every(w=>w.hasAxReference) && selectable)
         return {before:preparation.windows,after:windows.map(identity),requiresReplan:true};
       continue;

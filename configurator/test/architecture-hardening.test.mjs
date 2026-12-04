@@ -246,6 +246,59 @@ for (const observeRestoresAx of [false, true]) {
   });
 }
 
+test('GTD Support observes both AX-less Dia windows together and fails clearly if they remain unavailable', async () => {
+  const config = starterV3();
+  config.apps.dia = { name: 'Dia', match: { appNames: ['Dia'] } };
+  config.workspaces.support = {
+    name: 'Support', spaceLabel: 'support', defaultConfiguration: 'wide',
+    windows: { dia: { app: 'dia', required: false, selector: { movable: true, non_empty_title: true } } },
+    configurations: { wide: {
+      activation: { type: 'windowPresent', role: 'dia' },
+      layout: { type: 'canvas', regions: [{ role: 'dia', grid: '1:2:0:0:1:1' }] },
+      runtime: { runner: 'gtd_support', runnerOptions: { mode: 'wide' } }
+    } }
+  };
+  config.hardwareProfiles.mac_mini.setups.single_wide.lanes[0].workspaceOrder.push('support');
+  const f = await fixture(config);
+  const args = ['workspace', 'support'];
+  const result = output => JSON.parse(output.replace(/\nSPACEWRIGHT_VERIFIED\n$/, ''));
+  try {
+    f.env.SPACEWRIGHT_BANNER_DISABLE = '1';
+    await writeFile(join(f.directory, 'bin', 'sysctl'), '#!/bin/sh\necho Macmini9,1\n', { mode: 0o755 });
+    await writeFile(join(f.stateRoot, 'machine.json'), JSON.stringify({
+      version: 2, hardwareProfile: 'mac_mini', hardwareProfileConfirmed: true, displayBindings: { wide: 'D' },
+      topologySelections: { 'external:wide': 'single_wide' }
+    }));
+    await f.setData(data => {
+      data.displays[0]['is-built-in'] = false;
+      Object.assign(data.spaces[0], { label: 'coding_wide', 'has-focus': true, 'is-visible': true });
+      data.spaces.push({ index: 2, uuid: 'ORIGIN', display: 1, label: 'other', type: 'float', 'is-visible': false });
+      const dia = { ...data.windows[0], pid: process.pid, app: 'Dia', title: '', space: 2,
+        'has-ax-reference': false, 'can-move': false, 'can-resize': false };
+      data.windows.push({ ...dia, id: 21 }, { ...dia, id: 22 });
+      data.resizeNeedsFocus = true;
+      data.axObservedApp = 'Dia';
+    });
+    const preview = result((await f.cli([...args, '--dry-run', '--json'])).stdout);
+    assert.equal(preview.plan.executable, true);
+    assert.equal(preview.plan.preparations.length, 1);
+    assert.deepEqual(preview.plan.preparations[0].windows.map(window => window.id), [21, 22]);
+    assert.equal(preview.plan.preparations[0].spaceUuid, 'ORIGIN');
+    const aggregate = result((await f.cli(['mode', 'auto', '--dry-run', '--json'])).stdout);
+    assert.ok(aggregate.plan.warnings.some(warning => warning.code === 'dia_window_unavailable'));
+    assert.deepEqual(await f.commands(), []);
+    await assert.rejects(f.cli(args), /yabai cannot access 2 Dia window/);
+    assert.equal((await f.commands()).some(command => command[0] === '--restart-service' || command[1] === 'window'), false);
+    await f.setData(data => { data.axObservation = true; data.resizeNeedsFocus = false; });
+    const applied = result((await f.cli(args)).stdout);
+    assert.equal(applied.status, 'completed');
+    const journal = JSON.parse(await readFile(applied.journal, 'utf8'));
+    const destination = journal.after.spaces.find(space => space.label === 'support_wide');
+    assert.equal(destination.focused, true);
+    assert.deepEqual(journal.after.windows.filter(window => window.space === destination.index).map(window => window.id), [21, 22]);
+  } finally { await f.close(); }
+});
+
 test('auto mode leaves an untitled Dia surface in place and lays out the titled window', async () => {
   const config = starterV3();
   config.settings = { cleanupEmptySpaces: 'all' };
