@@ -322,6 +322,12 @@ function inferUnlabeledSpace(snapshot, workspace, expectedDisplay, owners, reser
 export function compareState(snapshot, desired, machine = {}, options = {}) {
   const drifts = [];
   const matches = [];
+  const addUnavailableDia = (workspace, role, windows) => {
+    drifts.push(drift('dia_window_unavailable', desired.target.kind === 'workspace' ? 'blocker' : 'warning', workspace, {
+      role: role.role, windowIds: windows.map(window => window.id),
+      message: `GTD Support: yabai cannot access ${windows.length} Dia window(s). Run spacewright repair-yabai to recover window references.`
+    }));
+  };
   const bindings = options.displayBindings ?? currentDisplayBindings(snapshot, machine);
   const usedWindowIds = new Set();
   for(const label of new Set(desired.workspaces.map(w=>w.label))) {
@@ -339,12 +345,7 @@ export function compareState(snapshot, desired, machine = {}, options = {}) {
       const watched = workspace.windows.find(role => role.role === workspace.activation?.role);
       const unavailable = unavailableSupportWindows(snapshot, workspace, watched);
       drifts.push(drift('workspace_inactive', 'warning', workspace, { reason: unavailable.length ? 'window_ax_reference_missing' : 'primary_window_missing' }));
-      if (unavailable.length) {
-        drifts.push(drift('dia_window_unavailable', desired.target.kind === 'workspace' ? 'blocker' : 'warning', workspace, {
-          role: watched.role, windowIds: unavailable.map(window => window.id),
-          message: `GTD Support: yabai cannot access ${unavailable.length} Dia window(s). Run spacewright repair-yabai to recover window references.`
-        }));
-      }
+      if (unavailable.length) addUnavailableDia(workspace, watched, unavailable);
     }
     return active;
   });
@@ -436,14 +437,17 @@ export function compareState(snapshot, desired, machine = {}, options = {}) {
         }));
         continue;
       }
-      if (!desiredWindow.required) {
+      const unavailableDia = unavailableSupportWindows(snapshot, workspace, desiredWindow);
+      if (!selected.length && unavailableDia.length) {
+        addUnavailableDia(workspace, desiredWindow, unavailableDia);
+      } else if (!desiredWindow.required) {
         const unavailable = snapshot.windows.filter(window => desiredWindow.appNames.includes(window.app)
           && window.hasAxReference === false && window.frameVerified && !window.minimized && !window.sticky);
         if (unavailable.length) drifts.push(drift('optional_windows_unavailable', 'warning', workspace,
           { role: desiredWindow.role, windowIds: unavailable.map(window => window.id) }));
       }
       if (!selected.length) {
-        if (retained.length) continue;
+        if (retained.length || unavailableDia.length) continue;
         if(!desiredWindow.required && workspace.runner==='primary_helper' && desiredWindow.role==='helper' && desiredWindow.appKey==='outlook'
           && (options.runningApps?.has('Microsoft Outlook')
             || options.attemptedOptionalWindows?.has(`${workspace.workspaceId}:${desiredWindow.role}:refresh_app`)

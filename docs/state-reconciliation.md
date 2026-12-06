@@ -71,22 +71,25 @@ Coding Control on Sidecar can also observe one verified Cyberduck window left
 in another managed Space, including on the primary display.
 An optional visit restores the previously visible Space on the observed display
 and then restores the original focus.
-In Auto, at least two distinct app processes with identifiable Calendar, Notes,
-or Reminders windows that still lack AX access after observation can use the same
-guarded service recovery. The preview lists these windows and the conditional
-restart. Immediately before restart, recovery checks the original windows and
-looks again for usable alternatives. A single unavailable optional app, a
-disabled budget, or a desktop that fails the recovery preflight leaves other
-available roles free to arrange. If references are still missing after recovery,
-Auto reports the affected optional roles as skipped.
+In Auto, identifiable Calendar, Notes, Reminders or Sidecar Cyberduck windows
+that still lack AX access after observation can use guarded service recovery
+when at least two distinct app processes are affected. The preview lists these
+windows and the conditional restart. Immediately before restart, recovery
+checks the original windows and looks again for usable alternatives. Auto
+continues arranging available roles when the recovery budget is disabled or
+the desktop fails the recovery preflight. If references are still missing
+after recovery, Auto reports the affected optional roles as skipped.
 GTD Support leaves untitled optional Dia windows in place, even when the role
 requires a title. They remain visible to Space-occupancy checks and are
 excluded from Sandbox. Once titled, they can participate in the normal layout.
 If no Dia window is selectable and yabai lacks references to verified Dia
 windows on the same Space and expected display, SpaceWright observes that
-Space once before applying layout. Unavailable Dia windows are reported as
-skipped during Auto. An explicit GTD Support shortcut reports failure if it
-still cannot arrange any of the observed windows.
+Space once before applying layout. If every observed Dia window still lacks its
+AX reference and its identity and Space still match, Auto can use the same
+guarded restart within the shared recovery budget. After recovery, the normal
+title and capability selectors decide which windows to arrange. Auto reports
+Dia as skipped if still unavailable. An explicit GTD Support shortcut reports
+failure if no Dia window can be selected and yabai still lacks its references.
 For an optional multi-window role with selectable AX windows, those known windows
 can be laid out while other AX-less surfaces produce `optional_windows_unavailable`
 warnings. Required multi-window roles retain bounded AX observation and

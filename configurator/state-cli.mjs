@@ -142,7 +142,7 @@ function printPlan(plan, comparison) {
   for (const blocker of plan.blockers) console.log(`BLOCK   ${describeBlocker(blocker)}`);
   for (const warning of plan.warnings) console.log(`WARN    ${warning.code} ${warning.workspaceId || ''} ${warning.role || warning.roles?.join(' / ') || ''}`.trimEnd());
   if (plan.optionalAxRecovery) {
-    const apps = plan.optionalAxRecovery.windows.map(window => window.app).join(', ');
+    const apps = [...new Set(plan.optionalAxRecovery.windows.map(window => window.app))].join(', ');
     console.log(`RECOVER one guarded yabai restart if window references remain unavailable after observation: ${apps}`);
   }
   if (!plan.actions.length) console.log('OK      no changes required');
@@ -623,7 +623,7 @@ async function applyPlan(target) {
         await atomicWrite(journalFile,journal);
         recovery = await repairYabai(runId, initial.machine, {
           expectedSnapshot: observed || initial.snapshot,
-          shouldRestart: requiredRecovery ? undefined : snapshot => optionalAxRecoveryWindows(preparations, snapshot).length >= 2,
+          shouldRestart: requiredRecovery ? undefined : snapshot => optionalAxRecoveryWindows(preparations, snapshot).length > 0,
           beforeCommand: () => assertSavedConfiguration(initial)
         });
         observed = null;

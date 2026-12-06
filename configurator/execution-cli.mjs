@@ -142,6 +142,8 @@ try {
           ? 'still does not match the required mail window selector after Space observation'
           : preparation.type === 'outlook_native_bounds'
           ? 'native window adjustment did not verify; the existing layout was kept'
+          : preparation.adapter === 'gtd_support'
+          ? 'is still unavailable to yabai after Space observation'
           : `is still unavailable to yabai after ${method}; its window layout was skipped`;
         process.stderr.write(`[WARN] ${preparation.window.app} ${detail}\n`);
       }
