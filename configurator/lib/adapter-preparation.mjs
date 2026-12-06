@@ -1,4 +1,4 @@
-import { selectRole, selectorResult, workspaceIsActive, finalWindowOwners, isTransientTooltip } from './window-policy.mjs';
+import { selectRole, selectorResult, workspaceIsActive, finalWindowOwners, isTransientTooltip, isUntitledSupportWindow } from './window-policy.mjs';
 import { sameWindowIdentity } from './recovery.mjs';
 import { geometryForSpace, gridFrame } from './grid-geometry.mjs';
 
@@ -137,31 +137,51 @@ export function unavailableSupportWindows(snapshot, workspace, role) {
     && !window.ignoredDisplay && (role.windowId == null || role.windowId === window.id));
 }
 
+function selectableDiaWindows(snapshot, workspace, role) {
+  const windows = snapshot.windows.filter(window => !isUntitledSupportWindow(workspace, role, window));
+  return selectRole(windows, role).eligible;
+}
+
 function diaSpaceObservation(snapshot, workspace, role, displayUuid) {
   const windows = unavailableSupportWindows(snapshot, workspace, role);
   const [first] = windows;
-  if (!first || selectRole(snapshot.windows, role).eligible.length || !windows.every(window =>
+  if (!first || selectableDiaWindows(snapshot, workspace, role).length || !windows.every(window =>
     window.pid > 0 && window.processFingerprint && window.space === first.space && window.pid === first.pid)) return null;
   const origin = snapshot.spaces.find(space => space.index === first.space && space.layout === 'float' && !space.ignoredDisplay);
   if (!origin || snapshot.displays.find(display => display.index === origin.display)?.uuid !== displayUuid) return null;
   const observation = boundedSpaceObservation(snapshot, workspace, role, first);
-  return observation?.returnSpaceUuid ? { ...observation, windows: windows.map(identity) } : null;
+  return observation?.returnSpaceUuid ? { ...observation, adapter: workspace.runner, windows: windows.map(identity) } : null;
 }
 
 export function optionalAxRecoveryWindows(preparations, snapshot) {
   if (snapshot.completeness !== 'complete') return [];
   const apps = new Map();
+  const diaWindows = new Map();
   for (const preparation of preparations) {
-    if (preparation.type !== 'observe_space' || !preparation.bestEffort
-      || !optionalAxApps.has(preparation.selection.appKey)) continue;
+    if (preparation.type !== 'observe_space' || !preparation.bestEffort) continue;
     const space = snapshot.spaces.find(item => item.uuid === preparation.spaceUuid && !item.ignoredDisplay);
+    const role = preparation.selection;
+    if (preparation.adapter === 'gtd_support' && role.appKey === 'dia') {
+      const workspace = { runner: preparation.adapter };
+      const unavailable = unavailableSupportWindows(snapshot, workspace, role);
+      if (space?.layout === 'float'
+        && snapshot.displays.find(display => display.index === space.display)?.uuid === preparation.displayUuid
+        && !selectableDiaWindows(snapshot, workspace, role).length
+        && preparation.windows.every(expected => unavailable.some(window =>
+          window.space === space.index && sameWindowIdentity(expected, window)))) {
+        for (const window of preparation.windows) diaWindows.set(window.id, window);
+      }
+      continue;
+    }
+    if (!optionalAxApps.has(role.appKey)) continue;
     const window = snapshot.windows.find(item => item.id === preparation.window.id);
     if (space && window?.space === space.index && sameWindowIdentity(preparation.window, window)
       && window.pid > 0 && window.processFingerprint && isUnavailableOptionalWindow(window)
-      && !selectRole(snapshot.windows, preparation.selection).eligible.length) apps.set(window.app, window);
+      && !selectRole(snapshot.windows, role).eligible.length) apps.set(window.app, window);
   }
-  return apps.size >= 2 && new Set([...apps.values()].map(window => window.pid)).size >= 2
+  const otherApps = apps.size >= 2 && new Set([...apps.values()].map(window => window.pid)).size >= 2
     ? [...apps.values()].map(identity) : [];
+  return [...diaWindows.values(), ...otherApps];
 }
 
 export function preparationsFor(snapshot,desired,{attemptedOptionalWindows=new Set(),runningApps=new Set(),displayBindings={},displayWillChange=false}={}) {
@@ -329,11 +349,13 @@ export async function verifyPreparation(preparation,{discover,poll,check=()=>{},
         if(!sameWindowIdentity(expected,current) || current.space!==space.index)throw new Error('observation window changed; replan required');
         return current;
       });
-      const selection = preparation.bestEffort ? selectRole(after.windows, preparation.selection,
-        preparation.verifyOriginalSelection ? { targetSpace: space.index } : undefined).selected : [];
+      const isDia = preparation.adapter === 'gtd_support' && preparation.selection.appKey === 'dia';
+      const selection = isDia ? selectableDiaWindows(after, { runner: preparation.adapter }, preparation.selection)
+        : preparation.bestEffort ? selectRole(after.windows, preparation.selection,
+          preparation.verifyOriginalSelection ? { targetSpace: space.index } : undefined).selected : [];
       const selectable = !preparation.bestEffort || (preparation.verifyOriginalSelection
         ? selection.length === 1 && sameWindowIdentity(preparation.window, selection[0])
-        : preparation.selection.appKey === 'dia' ? selection.some(candidate => windows.some(window => sameWindowIdentity(window, candidate)))
+        : isDia ? selection.some(candidate => windows.some(window => sameWindowIdentity(window, candidate)))
           : selection.length > 0);
       if(space.focused && windows.every(w=>w.hasAxReference) && selectable)
         return {before:preparation.windows,after:windows.map(identity),requiresReplan:true};
