@@ -89,6 +89,7 @@ try {
     };
     const retainSandboxGeometry = async receipt => {
       await assertExecutionAllowed(stateRoot);
+      await checkDesktop();
       await durableJson(join(operationRoot(stateRoot, operationRunId), `sandbox-geometry-${receipt.identity.id}.json`),
         { type: 'sandbox_geometry_retained', ...receipt });
     };

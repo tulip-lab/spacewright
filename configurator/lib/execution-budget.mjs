@@ -17,7 +17,9 @@ export async function consumeBudget(stateRoot,kind,{env=process.env,pid=process.
     const owner=await assertExecutionAllowed(stateRoot,env,pid);
     const document=await readJson(join(root,'budgets.json'));
     if(!document || document.runId!==owner.runId || document.token!==owner.token)throw new Error('execution budget state is unavailable');
-    if(document.remaining[kind]<=0)throw new Error(`${kind} execution budget exhausted`);
+    if(document.remaining[kind]<=0)throw Object.assign(new Error(`${kind} execution budget exhausted`), {
+      code: 'SPACEWRIGHT_EXECUTION_BUDGET_EXHAUSTED', budget: kind
+    });
     document.remaining[kind]--;document.consumed[kind]++;
     await durableJson(join(root,'budgets.json'),document);
     return {remaining:document.remaining[kind],deadline:new Date(owner.deadlineAt).getTime()};
