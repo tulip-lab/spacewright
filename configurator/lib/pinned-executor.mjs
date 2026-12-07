@@ -28,7 +28,9 @@ export function confirmDesktopMutation(verify, discover, options) {
 }
 
 function complete(snapshot) {
-  if(snapshot.completeness!=='complete')throw new Error(snapshot.message || 'incomplete discovery; no mutation permitted');
+  if(snapshot.completeness!=='complete')throw Object.assign(
+    new Error(snapshot.message || 'incomplete discovery; no mutation permitted'), { code: 'SPACEWRIGHT_DISCOVERY_INCOMPLETE' }
+  );
   const age=Date.now()-new Date(snapshot.capturedAt).getTime();
   if(!Number.isFinite(age) || age<0 || age>15000)throw new Error('discovery expired; replan required');
   return snapshot;
@@ -133,7 +135,7 @@ function geometryError(expected, result) {
   });
 }
 
-async function resizeWithFocusRetry({ before, resolve, apply, query, discover, mutate, retry, keepFocus }, allowFocusRetry) {
+async function resizeWithFocusRetry({ before, resolve, apply, query, discover, mutate, retry, keepFocus, canRetainSandbox }, allowFocusRetry) {
   try {
     await apply(before);
   } catch (error) {
@@ -143,14 +145,26 @@ async function resizeWithFocusRetry({ before, resolve, apply, query, discover, m
     const context = !next.space.visible && resizeFocusContext(snapshot, next.space);
     if (!context) throw error;
     const { target, returnTo } = context;
-    await retry();
+    try { await retry(); }
+    catch (budgetError) {
+      if (canRetainSandbox && budgetError.code === 'SPACEWRIGHT_EXECUTION_BUDGET_EXHAUSTED' && budgetError.budget === 'commandRetry') {
+        throw error;
+      }
+      throw budgetError;
+    }
     const fresh = await discover();
-    resolve(fresh);
+    const { window: beforeFocus } = resolve(fresh);
     if (!resolveFocusAnchor(fresh, returnTo.at(-1)).focused || !resolveFocusAnchor(fresh, returnTo[0]).visible) throw error;
     let completed = false;
     try {
       await focusSpace(fresh, target, 'resize_focus', mutate);
-      const focusedTarget = resolve(await discover());
+      const focusedSnapshot = await discover().catch(focusError => {
+        if (focusError.code === 'SPACEWRIGHT_DISCOVERY_INCOMPLETE') {
+          focusError.frameBeforeResizeFocus = beforeFocus.frame;
+        }
+        throw focusError;
+      });
+      const focusedTarget = resolve(focusedSnapshot);
       if (!focusedTarget.space.focused || !focusedTarget.space.visible) throw error;
       await apply(focusedTarget);
       completed = true;
@@ -160,13 +174,14 @@ async function resizeWithFocusRetry({ before, resolve, apply, query, discover, m
   }
 }
 
-export async function executePinnedWorkspace(plan,workspaceId,{discover: discoverState,mutate,moveNativePosition,retryResize,retainSandboxGeometry,createdSpaces={},registerCreated=async()=>{}}) {
+export async function executePinnedWorkspace(plan,workspaceId,{discover: discoverState,discoverFocus,mutate,moveNativePosition,retryResize,retainSandboxGeometry,createdSpaces={},registerCreated=async()=>{}}) {
   const byId=plan.workspaces.filter(w=>w.workspaceId===workspaceId);
   const matches=byId.length?byId:plan.workspaces.filter(w=>w.runtimeId===workspaceId);
   if(matches.length!==1)throw new Error('workspace outside fixed plan or runtime id is ambiguous');
   const workspace=matches[0];
   let uuid=workspace.targetSpace?.uuid || createdSpaces[workspace.workspaceId];
   const query = () => discoverState({ displayUuid: workspace.targetDisplay?.uuid, spaceUuid: uuid });
+  const focusQuery = discoverFocus || query;
   const discover = async () => validatePlanObjects(plan, await query(), workspace.workspaceId);
   let snapshot=complete(await discover());
   const display=displayFor(snapshot,workspace.targetDisplay,uuid);
@@ -295,16 +310,19 @@ export async function executePinnedWorkspace(plan,workspaceId,{discover: discove
                 before = resolve(await discover());
               }
             }
+            const canRetainSandbox = workspace.workspaceId === '__sandbox' && op === '--grid' && Boolean(retainSandboxGeometry);
             try {
               await resizeWithFocusRetry({
-                before, resolve, apply, query, discover, mutate,
-                retry:retryResize, keepFocus:keepResizeFocus
+                before, resolve, apply, query:focusQuery, discover, mutate,
+                retry:retryResize, keepFocus:keepResizeFocus, canRetainSandbox
               }, action.focusRetry === 'hidden_space_once' && Boolean(retryResize));
             } catch (error) {
-              if (workspace.workspaceId !== '__sandbox' || op !== '--grid' || !retainSandboxGeometry
-                || error.code !== 'SPACEWRIGHT_GEOMETRY_PENDING') throw error;
+              if (!canRetainSandbox || error.code !== 'SPACEWRIGHT_GEOMETRY_PENDING' && !error.frameBeforeResizeFocus) throw error;
               const { space, display, window } = resolve(await discover());
               if (space.layout !== 'float' || !hasVerifiedSandboxFrame(window, display)) throw error;
+              if (error.frameBeforeResizeFocus && ['x', 'y', 'w', 'h'].some(key => window.frame[key] !== error.frameBeforeResizeFocus[key])) {
+                throw error;
+              }
               await retainSandboxGeometry({ identity: expected, spaceUuid: space.uuid,
                 displayUuid: display.uuid, displayFrame: display.gridGeometry?.frame || display.frame, frame: window.frame, grid: value,
                 expectedFrame: geometryMatches(window, display, { grid: value }).expected });
@@ -315,7 +333,7 @@ export async function executePinnedWorkspace(plan,workspaceId,{discover: discove
       }
     }
   } finally {
-    if (preparedFocus) await restoreResizeFocus(query, preparedFocus.target, preparedFocus.returnTo, mutate);
+    if (preparedFocus) await restoreResizeFocus(focusQuery, preparedFocus.target, preparedFocus.returnTo, mutate);
   }
   return createdSpaces;
 }

@@ -193,6 +193,47 @@ test('Space creation confirms its UUID from discovery without per-Space grid geo
   assert.deepEqual(created, { __sandbox: 'NEW' });
   assert.deepEqual(commands, ['ensure_space', 'label', 'set_space_layout']);
 });
+
+for (const exhausted of [false, true]) test(`Sandbox retains verified bounds when ${exhausted
+  ? 'the command retry budget is exhausted' : 'focused geometry is temporarily unreadable'}`, async () => {
+  const live = snapshot();
+  const workspaceId = '__sandbox';
+  live.spaces[0].visible = true;
+  live.spaces[1].visible = false;
+  const actual = { x: 10, y: 100, w: 600, h: 400 };
+  Object.assign(live.windows[0], { space: 2, display: 1, frame: actual, movable: true, resizable: true });
+  const plan = {
+    scope: 'mode',
+    workspaces: [{ workspaceId, label: 'personal', targetSpace: live.spaces[1], targetDisplay: live.displays[0] }],
+    selectedWindows: [{ ...live.windows[0], workspaceId, selector: { movable: true, resizable: true } }],
+    actions: [{ type: 'resize_window', workspaceId, windowId: 10, grid: '1:1:0:0:1:1', focusRetry: 'hidden_space_once' }]
+  };
+  const commands = [], receipts = [];
+  await executePinnedWorkspace(plan, workspaceId, {
+    discover: async () => live.spaces[1].focused
+      ? { completeness: 'partial', message: 'target grid query timed out' }
+      : structuredClone(live),
+    discoverFocus: async () => structuredClone(live),
+    retryResize: async () => {
+      if (exhausted) throw Object.assign(new Error('commandRetry execution budget exhausted'), {
+        code: 'SPACEWRIGHT_EXECUTION_BUDGET_EXHAUSTED', budget: 'commandRetry'
+      });
+    },
+    retainSandboxGeometry: async receipt => { receipts.push(receipt); },
+    mutate: async (args, intent, verify) => {
+      commands.push(intent.type);
+      if (args[1] === 'space') {
+        for (const space of live.spaces) space.focused = space.visible = space.index === Number(args[3]);
+      }
+      return verify(structuredClone(live));
+    }
+  });
+  assert.deepEqual(commands, exhausted ? ['resize_window'] : ['resize_window', 'resize_focus', 'resize_focus_restore']);
+  assert.equal(live.spaces[0].focused, true);
+  assert.equal(receipts.length, 1);
+  assert.deepEqual(receipts[0].frame, actual);
+  assert.equal(receipts[0].spaceUuid, 'B');
+});
 function fixture() {
   let live = snapshot(), checkpoint;
   const commands = [], saves = [], consumed = [];
