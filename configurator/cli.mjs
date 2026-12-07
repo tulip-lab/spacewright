@@ -4,14 +4,13 @@ import { readFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { basename, dirname, join, resolve } from 'node:path';
-import { execFile, spawn } from 'node:child_process';
-import { promisify } from 'node:util';
+import { spawn } from 'node:child_process';
 import { CONFIG_COMPILER_VERSION, compileSkhd, compileV2, migrateV1, starterConfig, validateV2 } from './lib/config-v2.mjs';
 import { compileSkhdV3, compileV3, migrateV2ToV3, resolveV3, starterV3, validateV3 } from './lib/config-v3.mjs';
 import { atomicText, generationDocument, stableRead, withConfigurationWrite } from './lib/config-store.mjs';
 import { detectMacHardware } from './lib/hardware-detection.mjs';
 
-const execFileAsync = promisify(execFile);
+import { discoverDisplays } from './lib/discovery.mjs';
 const command = process.argv[2];
 const file = process.argv.slice(3).find(value => !value.startsWith('--'));
 const flags = Object.fromEntries(process.argv.slice(2).filter((value) => value.startsWith('--')).map((value) => {
@@ -33,12 +32,8 @@ async function resolutionContext(config, machineOverride) {
   const machinePath = resolve(flags.machine || join(stateRoot, 'machine.json'));
   const machine = machineOverride ?? (existsSync(machinePath) ? JSON.parse(await readFile(machinePath, 'utf8')) : { version: 2, displayBindings: {}, displayKinds: {}, topologySelections: {} });
   const hardware = await detectMacHardware({ modelIdentifier: String(flags.model || ''), allowSystemProfiler: !flags.model });
-  let snapshot;
-  if (flags.snapshot) snapshot = JSON.parse(await readFile(resolve(flags.snapshot), 'utf8'));
-  else {
-    try { snapshot = { unavailable: false, displays: JSON.parse((await execFileAsync('yabai', ['-m', 'query', '--displays'], { timeout: 5000, maxBuffer: 1_000_000 })).stdout) }; }
-    catch (error) { snapshot = { unavailable: true, displays: [], message: `display discovery failed: ${error.message}` }; }
-  }
+  const snapshot = flags.snapshot ? JSON.parse(await readFile(resolve(flags.snapshot), 'utf8'))
+    : await discoverDisplays({ deadline: Date.now() + 5000 });
   return { machine, hardware, snapshot, setupId: flags.setup || null };
 }
 

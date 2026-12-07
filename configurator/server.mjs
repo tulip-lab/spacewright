@@ -15,7 +15,7 @@ import { compileSkhd, compileV2, migrateV1, starterConfig, validateV2 } from './
 import { compileV3, confirmDisplaySetup, confirmedSetupFor, currentDisplayBindings, describeDisplays, matchingSetups, migrateV2ToV3, resolveV3, resolveSetupDisplayBindings, rememberTopologyBindings, selectHardwareProfile, setupBindingStatus, starterV3, topologyKey, validateV3 } from './lib/config-v3.mjs';
 import { detectMacHardware } from './lib/hardware-detection.mjs';
 import { captureWorkspace, rebindSnapshotDisplays } from './lib/state-engine.mjs';
-import { planDesktop } from './lib/live-plan.mjs';
+import { planDesktop, resolvePlanContext } from './lib/live-plan.mjs';
 import { generationDocument, verifyRuntimeDocument, withConfigurationWrite, stableRead,atomicText, hash } from './lib/config-store.mjs';
 import { discoverDisplays, discoverState } from './lib/discovery.mjs';
 import { classifyTopology, matchingRules, ruleContext } from './lib/automation-policy.mjs';
@@ -209,29 +209,19 @@ function targetFromPayload(payload) {
 async function livePlan(config, payload) {
   const validation = config.version === 3 ? validateV3(config) : validateV2(config);
   if (!validation.valid) return { validation };
-  const machine=await readMachine();
-  let snapshot=await discoverState(machine);
-  let effectiveConfig = config;
-  let resolution = null;
-  let target = targetFromPayload(payload);
-  if (config.version === 3) {
-    const hardware = await detectHardware();
-    resolution = resolveV3(config, { machine, hardware, snapshot });
-    effectiveConfig = resolution.v2;
-    snapshot = rebindSnapshotDisplays(snapshot, resolution.displayBindings);
-    const mode = config.hardwareProfiles[resolution.hardwareProfileId].setups[resolution.setupId].compatibilityMode;
-    if (target.kind === 'workspace' && !target.mode) target = { ...target, mode };
-    if (target.kind === 'mode' && target.id === 'auto') target = { kind: 'mode', id: mode, mode };
-  }
-  const pinnedMachine = resolution ? { ...machine, displayBindings: resolution.displayBindings } : machine;
-  if (resolution) delete pinnedMachine.topologyBindings;
-  const planning = await planDesktop({ config: effectiveConfig, runtime: compileV2(effectiveConfig), target, snapshot,
-    machine: pinnedMachine, stateRoot });
-  return { validation, snapshot, ...planning, resolution: resolution ? {
+  const machine = await readMachine();
+  const snapshot = await discoverState(machine);
+  const hardware = config.version === 3 ? await detectHardware() : null;
+  const requested = targetFromPayload(payload);
+  const context = resolvePlanContext(config, { machine, hardware, snapshot, target: requested });
+  const { resolution } = context;
+  const planning = await planDesktop({ ...context, stateRoot,
+    allowOptionalAxRecovery: context.automatic });
+  return { validation, snapshot: context.snapshot, ...planning, resolution: resolution ? {
     hardwareProfileId: resolution.hardwareProfileId,
     setupId: resolution.setupId,
     topologyKey: resolution.topologyKey
-  } : null, effectiveConfig };
+  } : null, effectiveConfig: context.config };
 }
 
 function parseSkhdShortcutLine(line, source, config) {
@@ -691,11 +681,20 @@ async function api(request, response, url) {
     if (!currentPlan.plan.executable) return json(response, 422, {
       error: 'resolve the plan blockers before running', code: 'plan_blocked', blockers: currentPlan.plan.blockers
     });
-    const executionPayload = config.version === 3 && (payload.kind === 'mode' && payload.target === 'auto' || payload.kind === 'workspace' && !payload.mode)
+    const auto = payload.kind === 'mode' && payload.target === 'auto';
+    const setupBound = currentPlan.resolution && (auto || payload.kind === 'workspace' && !payload.mode);
+    const executionPayload = setupBound
       ? { ...payload, target: currentPlan.plan.target.id, mode: currentPlan.plan.target.mode }
       : payload;
     let execution; try { execution = commandsForExecution(currentPlan.effectiveConfig || config, executionPayload); } catch (error) { return json(response, 422, { error: error.message }); }
-    for (const command of execution.commands) command.push(`--expected-plan-id=${payload.expectedPlanId}`, `--expected-config-digest=${payload.expectedConfigDigest}`, `--expected-snapshot-id=${payload.expectedSnapshotId}`);
+    for (const command of execution.commands) {
+      if (auto) command[1] = 'auto';
+      if (setupBound) {
+        const { setupId, topologyKey, hardwareProfileId } = currentPlan.resolution;
+        command.push(`--expected-setup=${setupId}`, `--expected-hardware-profile=${hardwareProfileId}`, `--expected-topology=${topologyKey}`);
+      }
+      command.push(`--expected-plan-id=${payload.expectedPlanId}`, `--expected-config-digest=${payload.expectedConfigDigest}`, `--expected-snapshot-id=${payload.expectedSnapshotId}`);
+    }
     const id = randomBytes(10).toString('hex'); const task = { id, kind: payload.kind, target: payload.target, mode: execution.mode, status: 'queued', createdAt: new Date().toISOString(), startedAt: null, finishedAt: null, exitCode: null, logs: [], child: null };
     if (!rememberTask(task)) return json(response, 429, { error: 'task capacity reached; wait for an active task to finish', code: 'task_capacity' });
     void enqueueTask(task, execution.commands); return json(response, 202, { task: taskView(task) });
@@ -767,7 +766,7 @@ async function api(request, response, url) {
     for (const name of runFiles) {
       try {
         const run = JSON.parse(await readFile(join(runsRoot, name), 'utf8'));
-        recentRuns.push({ runId: run.runId, status: run.status, target: run.target, createdAt: run.createdAt, finishedAt: run.finishedAt || null, exitCode: run.exitCode ?? null, phase: run.phase, transitionRunId: run.transitionRunId, error: run.error, planId: run.plan?.planId || null });
+        recentRuns.push({ runId: run.runId, status: run.status, target: run.target, createdAt: run.createdAt, finishedAt: run.finishedAt || null, exitCode: run.exitCode ?? null, phase: run.phase, timingsMs: run.timingsMs, transitionRunId: run.transitionRunId, error: run.error, planId: run.plan?.planId || null });
       } catch {}
     }
     const recentTransitions = await readTransitionHistory(stateRoot, 10);

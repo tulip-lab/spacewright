@@ -164,6 +164,34 @@ and surface the latest attempt in `spacewright mode-status`. Add
 `--dry-run --json` to read the same failure from `reason.code` and
 `reason.message` without writing history.
 
+The shortcut, direct `spacewright apply auto`, and Web Configurator's
+**Current display setup** preview use the same setup and recovery policy. The
+Web execution still requires the reviewed plan digest. If that plan exposes a
+guarded restart, the confirmation includes that recovery effect.
+
+`spacewright apply auto --dry-run --json` reports planning time in
+`timingsMs.preflight`. An apply records completed phases in `timingsMs`,
+including preparation, service recovery, layout, verification, and optional
+display or reconciliation work. The transition and Web task link to that
+execution and show the same phase durations. A verified repeat with zero
+actions sets `noop: true` and records only preflight. Phase timings use the
+apply process's monotonic clock. Shortcut discovery and queueing can add to
+the wall-clock duration seen by the user.
+
+### Hardware acceptance
+
+On each actual Mac and display combination, use `spacewright setup status`
+and an Auto dry run to confirm the active setup and recovery effects before
+arranging the desktop. For a physical shortcut test, capture the matching
+entry from `spacewright transition-history` after each press. Check the
+first run's linked journal for Space identity, per-window frames, focus, and
+reported skips. Check the second for `noop: true` and zero desktop operations.
+After sleep/wake or a Sidecar reconnect, repeat the preview to confirm the
+current topology and then repeat the same checks. With Tall + Sidecar,
+verify the four configured GTD AI roles individually when all four apps
+have windows. The layout configuration and overlap policy are specific to
+each user's setup.
+
 If a window opens, closes, or changes identity during execution, the object
 check stops the transition because its plan may no longer be safe. Earlier
 actions may already have completed. Once the desktop has settled, run

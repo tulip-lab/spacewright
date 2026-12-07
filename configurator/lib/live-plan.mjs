@@ -1,10 +1,32 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { currentDisplayBindings } from './config-v3.mjs';
+import { currentDisplayBindings, resolveModeTransition, resolveV3 } from './config-v3.mjs';
 import { readSpaceLabelHints, readVerifiedLayout } from './space-label-history.mjs';
-import { buildDesiredState, buildExecutionPlan, compareState } from './state-engine.mjs';
+import { buildDesiredState, buildExecutionPlan, compareState, rebindSnapshotDisplays } from './state-engine.mjs';
+
+import { compileV2 } from './config-v2.mjs';
 
 const execFileAsync = promisify(execFile);
+
+export function resolvePlanContext(portableConfig, { machine, hardware, snapshot, target, displayTransition }) {
+  const automatic = target.kind === 'mode' && target.id === 'auto';
+  if (automatic && (portableConfig.version !== 3 || displayTransition)) {
+    throw new Error('Auto requires a confirmed v3 setup and preserves the current display configuration');
+  }
+  if (portableConfig.version !== 3) {
+    return { config: portableConfig, machine, snapshot, target, runtime: compileV2(portableConfig), resolution: null, automatic };
+  }
+  const resolution = displayTransition
+    ? resolveModeTransition(portableConfig, { machine, hardware, snapshot, mode: target.mode })
+    : resolveV3(portableConfig, { machine, hardware, snapshot });
+  const mode = portableConfig.hardwareProfiles[resolution.hardwareProfileId].setups[resolution.setupId].compatibilityMode;
+  const normalizedTarget = automatic ? { ...target, id: mode, mode }
+    : target.kind === 'workspace' && !target.mode ? { ...target, mode } : target;
+  const pinnedMachine = { ...machine, displayBindings: resolution.displayBindings };
+  delete pinnedMachine.topologyBindings;
+  return { config: resolution.v2, machine: pinnedMachine, snapshot: rebindSnapshotDisplays(snapshot, resolution.displayBindings),
+    target: normalizedTarget, runtime: compileV2(resolution.v2), resolution, automatic };
+}
 
 export async function planDesktop({ config, runtime, target, snapshot, machine, stateRoot, signal,
   contextSnapshot, sandboxWindowIds, sandboxGeometryRetained, displayProfile, displayPrepared, attemptedOptionalWindows, allowOptionalAxRecovery }) {
