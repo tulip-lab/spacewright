@@ -200,6 +200,41 @@ test('truncated yabai collections fall back to bounded single-object sampling',a
     assert.equal(snapshot.completeness,'complete');assert.equal(snapshot.displays.length,1);assert.equal(snapshot.spaces.length,1);
   }finally{await rm(directory,{recursive:true,force:true});}
 });
+test('successful commands with mixed display, Space and window generations fail discovery', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'spacewright-inconsistent-desktop-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const executable = join(directory, 'yabai');
+  await writeFile(executable, `#!/bin/sh
+case "$3" in
+  --displays) echo '[{"index":1,"uuid":"D","spaces":[1,2]}]' ;;
+  --spaces) echo '[{"index":1,"uuid":"A","display":1},{"index":2,"uuid":"B","display":2}]' ;;
+  --windows) echo '[{"id":10,"app":"Code","display":2,"space":3,"can-move":true}]' ;;
+  *) exit 3 ;;
+esac
+`, { mode: 0o755 });
+  const snapshot = await discoverState(machine, { executable });
+  assert.equal(snapshot.completeness, 'partial');
+  assert.deepEqual(snapshot.missingQueries, ['space_display_mismatch', 'display_space_mismatch', 'window_space_display_mismatch']);
+});
+test('a Space roster still reporting an unobserved window cannot be used for empty cleanup', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'spacewright-unknown-occupancy-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const executable = join(directory, 'yabai');
+  await writeFile(executable, `#!/bin/sh
+case "$3" in
+  --displays) echo '[{"index":1,"uuid":"D","spaces":[1,2]}]' ;;
+  --spaces) echo '[{"index":1,"uuid":"A","display":1,"windows":[]},{"index":2,"uuid":"B","display":1,"label":"sandbox_solo","windows":[7]}]' ;;
+  --windows) echo '[]' ;;
+  *) exit 3 ;;
+esac
+`, { mode: 0o755 });
+  const snapshot = await discoverState(machine, { executable });
+  assert.equal(snapshot.completeness, 'complete');
+  assert.equal(snapshot.spaces[1].occupancyUnknown, true);
+  const config = starterConfig();
+  const desired = buildDesiredState(config, compileV2(config), { kind: 'mode', id: 'solo', mode: 'solo' }, snapshot);
+  assert.ok(!compareState(snapshot, desired, machine).drifts.some(drift => drift.code === 'empty_space_cleanup_required'));
+});
 test('indexed collection fallback rejects missing samples, invalid identities and changing endpoints',async()=>{
   const directory=await mkdtemp(join(tmpdir(),'spacewright-collection-integrity-'));
   try {

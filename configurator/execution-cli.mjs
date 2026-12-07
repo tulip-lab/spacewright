@@ -3,9 +3,9 @@ import { normalizeSnapshot } from './lib/state-engine.mjs';
 import { selectRole, WINDOWS_CHANGED, WINDOWS_CHANGED_EXIT } from './lib/window-policy.mjs';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { acquireExecution, runBounded, verifyLease, processIdentity,assertExecutionAllowed } from './lib/execution-coordinator.mjs';
-import { discoverFocusState, discoverState } from './lib/discovery.mjs';
-import { executePinnedWorkspace, executePinnedCleanup, executePinnedOrder, executePinnedFocus, confirmPendingMutation } from './lib/pinned-executor.mjs';
+import { acquireExecution, runBounded, sleep, verifyLease, processIdentity,assertExecutionAllowed } from './lib/execution-coordinator.mjs';
+import { desktopStateError, discoverFocusState, discoverState, readDesktopStatus, waitForDesktopReady } from './lib/discovery.mjs';
+import { executePinnedWorkspace, executePinnedCleanup, executePinnedOrder, executePinnedFocus, confirmDesktopMutation, confirmPendingMutation } from './lib/pinned-executor.mjs';
 import { durableJson, journalMutation, operationRoot } from './lib/operation-journal.mjs';
 import { readJson } from './lib/execution-coordinator.mjs';
 import { consumeBudget } from './lib/execution-budget.mjs';
@@ -47,18 +47,34 @@ try {
     const createdSpaces=await readJson(createdFile,{});
     const discover = gridScope => discoverState(envelope.machine, { deadline, signal: abort.signal, gridScope });
     const discoverFocus=()=>discoverFocusState(envelope.machine,{deadline,signal:abort.signal});
+    const queryDesktop = () => readDesktopStatus({ deadline: Math.min(deadline, Date.now() + 1500), signal: abort.signal });
+    const checkDesktop = async () => {
+      if (!envelope.desktop) return;
+      const status = await queryDesktop();
+      const issue = desktopStateError(status, envelope.desktop.displayLayout);
+      if (issue) throw issue;
+    };
+    const prepareCleanup = () => envelope.desktop && waitForDesktopReady(queryDesktop, {
+      expectedLayout: envelope.desktop.displayLayout, delay: sleep
+    });
+    const confirmOptions = { check: () => assertExecutionAllowed(stateRoot), poll: () => consumeBudget(stateRoot, 'confirmation') };
     const mutate=async(arguments_,intent,verify)=>{
       await assertExecutionAllowed(stateRoot);
       const confirmsSpace = ['workspace_focus', 'resize_focus', 'resize_focus_restore',
         'preparation_focus_departure', 'preparation_focus_restore', 'remove_empty_space'].includes(intent.type);
-      const discoverPostcondition = intent.type === 'resize_window'
+      const discoverPostcondition = ['resize_window','move_window'].includes(intent.type)
         ? () => discover({ displayUuid: intent.targetDisplayUuid, spaceUuid: intent.spaceUuid })
         : () => discover({});
+      await checkDesktop();
       const result=await journalMutation({stateRoot,runId:operationRunId,intent:{...intent,arguments:arguments_,attempted:true},
         run:()=>runBounded('yabai',arguments_,{deadline:Math.min(deadline,Date.now()+3000),signal:abort.signal,onChild:lease.trackChild}),
-        verify:async()=>confirmsSpace || intent.type === 'resize_window'
-          ? confirmPendingMutation(verify,confirmsSpace ? discoverFocus : discoverPostcondition,{check:()=>assertExecutionAllowed(stateRoot),poll:()=>consumeBudget(stateRoot,'confirmation')})
-          : verify(await discoverPostcondition())});
+        verify:()=>confirmDesktopMutation(snapshot=>{
+          if (snapshot.desktop) {
+            const issue=desktopStateError(snapshot.desktop, envelope.desktop?.displayLayout);
+            if (issue) throw issue;
+          }
+          return verify(snapshot);
+        },confirmsSpace ? discoverFocus : discoverPostcondition,confirmOptions)});
       process.stderr.write(`[MUTATION] ${JSON.stringify({...intent,attempted:true,status:'verified_success'})}\n`);
       return result;
     };
@@ -67,7 +83,7 @@ try {
       await durableJson(join(operationRoot(stateRoot, operationRunId), `sandbox-geometry-${receipt.identity.id}.json`),
         { type: 'sandbox_geometry_retained', ...receipt });
     };
-    const dependencies={discover,discoverFocus,mutate,retryResize:()=>consumeBudget(stateRoot,'commandRetry'),
+    const dependencies={discover,discoverFocus,mutate,prepareCleanup,retryResize:()=>consumeBudget(stateRoot,'commandRetry'),
       retainSandboxGeometry,createdSpaces,registerCreated:spaces=>durableJson(createdFile,spaces)};
     if(action==='prepare-operation') {
       let preparation=envelope.plan.preparations[Number(executable)];
@@ -111,6 +127,7 @@ try {
         const [exe,arguments_]=preparationCommand(preparation,departure ? await discover(gridScope) : before);
         let commandExitCode;
         try {
+          await checkDesktop();
           await journalMutation({stateRoot,runId:operationRunId,intent:{type:'adapter_preparation',preparation,windowId:null,identity:preparation.window,reversible:false},
             run:async()=>{const result=await runBounded(exe,arguments_,{deadline:phaseDeadline,signal:abort.signal,onChild:lease.trackChild});commandExitCode=result.code;return result;},
             verify:async()=>{relation=await verifyPreparation(preparation,{discover:()=>discoverState(envelope.machine,{deadline:phaseDeadline,signal:abort.signal,gridScope}),check,poll:()=>consumeBudget(stateRoot,'confirmation')});return relation;}});

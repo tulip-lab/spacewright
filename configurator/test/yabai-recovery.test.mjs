@@ -9,7 +9,8 @@ import { createLabelCheckpoint, recoverUnresponsiveYabai, recoverYabai, recovery
 import { starterConfig, compileV2 } from '../lib/config-v2.mjs';
 import { buildDesiredState, compareState, buildExecutionPlan } from '../lib/state-engine.mjs';
 import { executionCensus, isObservationOverlay, selectRole } from '../lib/window-policy.mjs';
-import { validatePlanObjects, executePinnedWorkspace, confirmPendingMutation } from '../lib/pinned-executor.mjs';
+import { validatePlanObjects, executePinnedCleanup, executePinnedWorkspace, confirmDesktopMutation, confirmPendingMutation } from '../lib/pinned-executor.mjs';
+import { desktopStateError, waitForDesktopReady } from '../lib/discovery.mjs';
 import { windowOccupiesSpace } from '../lib/finalization-policy.mjs';
 import { axReferenceError, AX_UNAVAILABLE_EXIT } from '../lib/adapter-preparation.mjs';
 import { sameWindowIdentity } from '../lib/recovery.mjs';
@@ -117,6 +118,51 @@ test('native window geometry is confirmed after asynchronous frame updates witho
   await assert.rejects(confirmPendingMutation(()=>{throw new Error('identity changed');},async()=>++reads,options),/identity changed/);
   assert.equal(reads,1);
   await assert.rejects(confirmPendingMutation(()=>{throw pending();},async()=>1,{...options,poll:async()=>{throw new Error('budget exhausted');}}),/budget exhausted/);
+});
+
+test('mutation confirmation waits for complete and current observations', async () => {
+  const complete = snapshot();
+  const partial = { ...complete, completeness: 'partial', message: 'hotplug during discovery' };
+  const fresh = { ...complete, windows: [{ ...complete.windows[0], space: 2 }] };
+  let observations = [partial, complete, fresh];
+  let called = 0;
+  const options = { delay: async () => {}, check: async () => {}, poll: async () => {} };
+  const confirmed = await confirmDesktopMutation(value => {
+    called++;
+    return value.windows[0].space === 2;
+  }, async () => observations.shift(), options);
+  assert.equal(confirmed, true);
+  assert.equal(called, 2);
+  await assert.rejects(confirmDesktopMutation(() => {
+    assert.fail('partial discovery reached the verifier');
+  }, async () => partial, options), /discovery incomplete/);
+});
+
+test('desktop readiness waits for two matching settled observations and reports blockers', async () => {
+  const ready = { status: 'ready', displayLayout: ['A', 'B'] };
+  const awake = { status: 'ready', displayLayout: ['B'] };
+  const options = { delay: async () => {} };
+  let observations = [{ status: 'mission_control_active' }, awake, { status: 'display_settling' }, ready, ready];
+  assert.equal(await waitForDesktopReady(async () => observations.shift(), options), ready);
+  assert.equal(observations.length, 0);
+  for (const status of ['session_locked', 'session_unavailable', 'desktop_state_unknown', 'mission_control_active']) {
+    await assert.rejects(waitForDesktopReady(async () => ({ status }), { ...options, samples: 2 }),
+      { code: `SPACEWRIGHT_${status.toUpperCase()}` });
+  }
+  assert.equal(desktopStateError(ready, awake.displayLayout).code, 'SPACEWRIGHT_DISPLAY_CHANGED');
+});
+
+test('cleanup retains a focused, visible, fullscreen or unconfirmed Space', async () => {
+  const live = snapshot();
+  const action = { type: 'remove_empty_space', spaceUuid: 'B', label: 'personal', displayUuid: 'D' };
+  const commands = [];
+  for (const property of ['focused', 'visibleForCleanup', 'nativeFullscreen', 'occupancyUnknown']) {
+    await executePinnedCleanup({ actions: [action] }, {
+      discover: async () => ({ ...live, spaces: [live.spaces[0], { ...live.spaces[1], [property]: true }] }),
+      mutate: async args => { commands.push(args); }
+    });
+  }
+  assert.deepEqual(commands, []);
 });
 function fixture() {
   let live = snapshot(), checkpoint;
@@ -402,6 +448,38 @@ test('an app minimum size reports the exact window and requested/actual geometry
       assert.equal(args[3],'--grid');value.windows[0].frame={x:0,y:0,w:1200,h:620};return verify(value);
     }
   }),/Code \(10\).*expected.*actual.*minimum window size/);
+});
+
+test('grid position correction uses one absolute move and still confirms the entire frame', async () => {
+  const value = snapshot();
+  const config = starterConfig();
+  const machine = { displayBindings: { primary: 'D' } };
+  value.spaces[0] = { ...value.spaces[0], label: 'coding_solo', visible: true, windows: [10] };
+  value.spaces[1].windows = [];
+  value.displays[0].frame = { x: -1200, y: 100, w: 1200, h: 800 };
+  Object.assign(value.windows[0], { app: 'Code', display: 1, movable: true, resizable: true, hasAxReference: true });
+  config.workspaces.coding.variants.solo.layout = { type: 'canvas', regions: [{ role: 'editor', grid: '2:1:0:0:1:1' }] };
+  const desired = buildDesiredState(config, compileV2(config), { kind: 'workspace', id: 'coding', mode: 'solo' }, value);
+  const plan = buildExecutionPlan(value, desired, compareState(value, desired, machine));
+  const commands = [];
+  let retries = 0;
+  await executePinnedWorkspace(plan, 'coding', {
+    discover: async () => value,
+    retryResize: async () => { retries++; },
+    mutate: async (args, intent, verify) => {
+      commands.push(args.slice(3));
+      if (args[3] === '--grid') {
+        value.windows[0].frame = { x: -1100, y: 125, w: 1200, h: 400 };
+        assert.equal(intent.positionCorrection, undefined);
+      } else {
+        assert.equal(intent.positionCorrection, true);
+        Object.assign(value.windows[0].frame, { x: -1200, y: 100 });
+      }
+      return verify(value);
+    }
+  });
+  assert.deepEqual(commands, [['--grid', '2:1:0:0:1:1'], ['--move', 'abs:-1200:100']]);
+  assert.equal(retries, 1);
 });
 for(const target of [{kind:'mode',id:'solo',mode:'solo'},{kind:'workspace',id:'coding',mode:'solo'}])test(`observation overlay churn preserves the ${target.kind} plan digest and app selection`,()=>{
   const value=snapshot(),config=starterConfig();
