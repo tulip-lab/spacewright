@@ -201,6 +201,12 @@ else
             command rm -rf "$staging_root"
             exit 1
         end
+        command swiftc -O "$staging_root/helpers/spacewright-ax-window-position.swift" -o "$staging_root/bin/spacewright-ax-window-position"
+        or begin
+            echo 'spacewright install: failed to compile native window position helper' >&2
+            command rm -rf "$staging_root"
+            exit 1
+        end
     end
     printf '%s\n' "$package_version" > "$staging_root/.spacewright-release"
     # rename refuses an already-published directory instead of nesting staging inside it.

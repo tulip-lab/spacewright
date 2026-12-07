@@ -2,7 +2,9 @@
 import { normalizeSnapshot } from './lib/state-engine.mjs';
 import { selectRole, WINDOWS_CHANGED, WINDOWS_CHANGED_EXIT } from './lib/window-policy.mjs';
 import { readFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { acquireExecution, runBounded, sleep, verifyLease, processIdentity,assertExecutionAllowed } from './lib/execution-coordinator.mjs';
 import { desktopStateError, discoverFocusState, discoverState, readDesktopStatus, waitForDesktopReady } from './lib/discovery.mjs';
 import { executePinnedWorkspace, executePinnedCleanup, executePinnedOrder, executePinnedFocus, confirmDesktopMutation, confirmPendingMutation } from './lib/pinned-executor.mjs';
@@ -58,7 +60,7 @@ try {
       expectedLayout: envelope.desktop.displayLayout, delay: sleep
     });
     const confirmOptions = { check: () => assertExecutionAllowed(stateRoot), poll: () => consumeBudget(stateRoot, 'confirmation') };
-    const mutate=async(arguments_,intent,verify)=>{
+    const mutate=async(arguments_,intent,verify,backend='yabai')=>{
       await assertExecutionAllowed(stateRoot);
       const confirmsSpace = ['workspace_focus', 'resize_focus', 'resize_focus_restore',
         'preparation_focus_departure', 'preparation_focus_restore', 'remove_empty_space'].includes(intent.type);
@@ -67,7 +69,7 @@ try {
         : () => discover({});
       await checkDesktop();
       const result=await journalMutation({stateRoot,runId:operationRunId,intent:{...intent,arguments:arguments_,attempted:true},
-        run:()=>runBounded('yabai',arguments_,{deadline:Math.min(deadline,Date.now()+3000),signal:abort.signal,onChild:lease.trackChild}),
+        run:()=>runBounded(backend,arguments_,{deadline:Math.min(deadline,Date.now()+3000),signal:abort.signal,onChild:lease.trackChild}),
         verify:()=>confirmDesktopMutation(snapshot=>{
           if (snapshot.desktop) {
             const issue=desktopStateError(snapshot.desktop, envelope.desktop?.displayLayout);
@@ -78,12 +80,19 @@ try {
       process.stderr.write(`[MUTATION] ${JSON.stringify({...intent,attempted:true,status:'verified_success'})}\n`);
       return result;
     };
+    const moveNativePosition = (window, x, y, intent, verify) => {
+      const helper = fileURLToPath(new URL('../bin/spacewright-ax-window-position', import.meta.url));
+      const options = [window.pid, window.id, x, y].map(String);
+      if (existsSync(helper)) return mutate(options, { ...intent, backend: 'native_ax' }, verify, helper);
+      const source = fileURLToPath(new URL('../helpers/spacewright-ax-window-position.swift', import.meta.url));
+      return mutate([source, ...options], { ...intent, backend: 'native_ax' }, verify, '/usr/bin/swift');
+    };
     const retainSandboxGeometry = async receipt => {
       await assertExecutionAllowed(stateRoot);
       await durableJson(join(operationRoot(stateRoot, operationRunId), `sandbox-geometry-${receipt.identity.id}.json`),
         { type: 'sandbox_geometry_retained', ...receipt });
     };
-    const dependencies={discover,discoverFocus,mutate,prepareCleanup,retryResize:()=>consumeBudget(stateRoot,'commandRetry'),
+    const dependencies={discover,discoverFocus,mutate,moveNativePosition,prepareCleanup,retryResize:()=>consumeBudget(stateRoot,'commandRetry'),
       retainSandboxGeometry,createdSpaces,registerCreated:spaces=>durableJson(createdFile,spaces)};
     if(action==='prepare-operation') {
       let preparation=envelope.plan.preparations[Number(executable)];

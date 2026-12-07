@@ -37,6 +37,7 @@ function normalizedWindow(window) {
     space: number(window.space),
     frame: frame(window.frame),
     frameVerified:window.frameVerified!==false,
+    ...(window.axFrameUnavailable === true && { axFrameUnavailable: true }),
     movable: truthy(window['can-move']),
     resizable: truthy(window['can-resize']),
     visible: window['is-visible'] !== false,

@@ -184,6 +184,9 @@ acknowledges a change, SpaceWright polls complete
 observations within the existing execution budget. A grid placement that
 applies the right size but misses the position can use one absolute move on
 the verified target display, followed by another full-frame check.
+If yabai reports a zero-sized Accessibility frame while WindowServer reports
+a real frame, the position correction resolves a fresh Accessibility reference
+for that exact process and window ID.
 
 `spacewright apply auto --dry-run --json` reports planning time in
 `timingsMs.preflight`. An apply records completed phases in `timingsMs`,
