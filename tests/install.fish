@@ -45,6 +45,12 @@ if command -q swiftc
     or exit 46
     "$geometry_self_test" | string match -q 'OK      screen geometry rejects non-finite frames'
     or exit 47
+    set -l position_helper "$installed_release_root/bin/spacewright-ax-window-position"
+    test -x "$position_helper"
+    or exit 48
+    "$position_helper" 2 0 -800 100 >/dev/null 2>&1
+    test $status -eq 1
+    or exit 49
 end
 test ("$bin_root/spacewright" version) = (string trim < "$package_root/VERSION")
 or exit 5

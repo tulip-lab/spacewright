@@ -159,6 +159,11 @@ test('native bounds replace stale yabai frames only for an exact unique ID and o
   const native={id:10,pid:100,frame:{x:4,y:35,w:1612,h:971}};
   const good=applyNativeWindowFrames([stale],[native]);
   assert.deepEqual(good.windows[0].frame,native.frame);assert.deepEqual(good.missing,[]);
+  assert.equal(good.windows[0].axFrameUnavailable, undefined);
+  const zeroFrame={...stale,frame:{x:0,y:0,w:0,h:0}};
+  const recovered=applyNativeWindowFrames([zeroFrame],[native]);
+  assert.equal(recovered.windows[0].axFrameUnavailable, true);
+  assert.deepEqual(recovered.windows[0].frame, native.frame);
   for(const frames of [[],[{...native,pid:101}],[native,native],[{...native,frame:{...native.frame,h:NaN}}]]) {
     const result=applyNativeWindowFrames([stale],frames);assert.deepEqual(result.missing,['window_geometry:10']);assert.deepEqual(result.windows[0].frame,stale.frame);
   }

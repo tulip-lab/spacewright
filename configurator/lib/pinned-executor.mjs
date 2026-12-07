@@ -52,9 +52,18 @@ export function validatePlanObjects(plan,snapshot,workspaceId) {
   }
   return snapshot;
 }
+function displayIdentity(snapshot, expected) {
+  const matches = snapshot.displays.filter(display => display.uuid === expected?.uuid);
+  const [display] = matches;
+  if (matches.length !== 1 || display.ignored || JSON.stringify(display.frame) !== JSON.stringify(expected.frame)) {
+    throw new Error('planned display identity or frame changed; replan required');
+  }
+  return display;
+}
+
 function displayFor(snapshot,expected,spaceUuid) {
-  const display=geometryForSpace(snapshot.displays.find(d=>d.uuid===expected?.uuid),spaceUuid);
-  if(!display || display.ignored || snapshot.displays.filter(d=>d.uuid===display.uuid).length!==1 || JSON.stringify(display.frame)!==JSON.stringify(expected.frame) || JSON.stringify(display.gridGeometry)!==JSON.stringify(expected.gridGeometry))throw new Error('planned display/grid geometry changed; replan required');
+  const display=geometryForSpace(displayIdentity(snapshot,expected),spaceUuid);
+  if(JSON.stringify(display.gridGeometry)!==JSON.stringify(expected.gridGeometry))throw new Error('planned display/grid geometry changed; replan required');
   return display;
 }
 function spaceFor(snapshot,uuid,labels) {
@@ -151,7 +160,7 @@ async function resizeWithFocusRetry({ before, resolve, apply, query, discover, m
   }
 }
 
-export async function executePinnedWorkspace(plan,workspaceId,{discover: discoverState,mutate,retryResize,retainSandboxGeometry,createdSpaces={},registerCreated=async()=>{}}) {
+export async function executePinnedWorkspace(plan,workspaceId,{discover: discoverState,mutate,moveNativePosition,retryResize,retainSandboxGeometry,createdSpaces={},registerCreated=async()=>{}}) {
   const byId=plan.workspaces.filter(w=>w.workspaceId===workspaceId);
   const matches=byId.length?byId:plan.workspaces.filter(w=>w.runtimeId===workspaceId);
   if(matches.length!==1)throw new Error('workspace outside fixed plan or runtime id is ambiguous');
@@ -167,7 +176,7 @@ export async function executePinnedWorkspace(plan,workspaceId,{discover: discove
     const before=new Set(snapshot.spaces.map(s=>s.uuid));
     let confirmedUuid;
     await mutate(['-m','space','--create',String(display.index)],{type:'ensure_space',workspaceId:workspace.workspaceId,targetDisplayUuid:display.uuid,reversible:false},s=>{
-      const target=displayFor(s,workspace.targetDisplay);
+      const target=displayIdentity(s,workspace.targetDisplay);
       const added=s.spaces.filter(x=>!before.has(x.uuid));
       if (!added.length) return false;
       if (added.length!==1 || added[0].display!==target.index) throw new Error('created Space is ambiguous; replan required');
@@ -199,7 +208,7 @@ export async function executePinnedWorkspace(plan,workspaceId,{discover: discove
       const value=operation==='--display'?String(currentDisplay.index):workspace.label;
       await mutate(['-m','space',String(space.index),operation,value],{type:action.type,spaceUuid:uuid,workspaceId:workspace.workspaceId,reversible:false},s=>{
         const live=spaceFor(s,uuid,[workspace.label,space.label]);
-        return operation==='--display'?live.display===displayFor(s,workspace.targetDisplay,uuid).index:live.label===value;
+        return operation==='--display'?live.display===displayIdentity(s,workspace.targetDisplay).index:live.label===value;
       });
     }
   }
@@ -248,11 +257,11 @@ export async function executePinnedWorkspace(plan,workspaceId,{discover: discove
               if(!result.matches)throw geometryError(expected, result);
               return true;
             };
-            const issueGeometry = (operation, argument, window, positionCorrection = false) =>
-              mutate(['-m','window',String(expected.id),operation,argument], {
-                ...intent, recoveryCandidate:window, recoverySpaceUuid:uuid, geometry:action.grid || action.geometry,
-                ...(positionCorrection && { positionCorrection })
-              }, verify);
+            const geometryIntent = window => ({
+              ...intent, recoveryCandidate:window, recoverySpaceUuid:uuid, geometry:action.grid || action.geometry
+            });
+            const issueGeometry = (operation, argument, window) =>
+              mutate(['-m','window',String(expected.id),operation,argument], geometryIntent(window), verify);
             let correctedPosition = false;
             const apply = async ({window,space}) => {
               try { await issueGeometry(op,value,window); }
@@ -265,7 +274,13 @@ export async function executePinnedWorkspace(plan,workspaceId,{discover: discove
                 if (!geometryError(expected,result).positionOnly) throw geometryError(expected,result);
                 await retryResize();
                 correctedPosition=true;
-                await issueGeometry('--move',`abs:${Math.round(result.expected.x)}:${Math.round(result.expected.y)}`,current.window,true);
+                const x = Math.round(result.expected.x), y = Math.round(result.expected.y);
+                const correction = { ...geometryIntent(current.window), positionCorrection: true };
+                if (current.window.axFrameUnavailable && current.window.pid > 1 && moveNativePosition) {
+                  await moveNativePosition(current.window, x, y, correction, verify);
+                } else {
+                  await mutate(['-m','window',String(expected.id),'--move',`abs:${x}:${y}`], correction, verify);
+                }
               }
             };
             let start = beforeCommand || await discover();

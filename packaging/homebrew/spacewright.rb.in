@@ -16,6 +16,7 @@ class Spacewright < Formula
                     "node_modules", "schemas", "CHANGELOG.md", "LICENSE", "package.json",
                     "package-lock.json", "README.md", "SECURITY.md", "VERSION"
     system "swiftc", libexec/"helpers/spacewright-banner.swift", "-o", libexec/"bin/spacewright-banner"
+    system "swiftc", "-O", libexec/"helpers/spacewright-ax-window-position.swift", "-o", libexec/"bin/spacewright-ax-window-position"
     bin.install_symlink libexec/"bin/spacewright"
     (share/"fish/vendor_conf.d").install_symlink libexec/"conf.d/spacewright.fish"
   end

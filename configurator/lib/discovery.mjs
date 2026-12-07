@@ -127,7 +127,8 @@ export function applyNativeWindowFrames(windows,frames) {
     const candidates=frames.filter(f=>Number(f.id)===Number(window.id));
     const native=candidates.length===1 && Number(candidates[0].pid)===Number(window.pid)?candidates[0]:null;
     const valid=native && ['x','y','w','h'].every(k=>Number.isFinite(native.frame?.[k])) && native.frame.w>=0 && native.frame.h>=0;
-    if(valid)return {...window,frame:native.frame,frameVerified:true};
+    if(valid)return {...window,frame:native.frame,frameVerified:true,
+      ...(window.frame?.w === 0 && window.frame?.h === 0 && native.frame.w > 0 && native.frame.h > 0 && { axFrameUnavailable:true }) };
     // Noninteractive root/helper surfaces can be absent from WindowServer.
     // Movable windows used for layout cannot silently use cached AX bounds.
     if(window['can-move'] && !window['is-minimized'] && !window['is-native-fullscreen'])missing.push(`window_geometry:${window.id}`);

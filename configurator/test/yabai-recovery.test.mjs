@@ -164,6 +164,35 @@ test('cleanup retains a focused, visible, fullscreen or unconfirmed Space', asyn
   }
   assert.deepEqual(commands, []);
 });
+
+test('Space creation confirms its UUID from discovery without per-Space grid geometry', async () => {
+  const live = snapshot();
+  const [display] = live.displays;
+  display.gridGeometry = { frame: display.frame, padding: { top: 4, bottom: 4, left: 4, right: 4 }, gap: 4 };
+  const label = 'sandbox_wide';
+  const plan = {
+    scope: 'mode',
+    workspaces: [{ workspaceId: '__sandbox', label, targetDisplay: display, spaceLayout: 'float' }],
+    selectedWindows: [],
+    actions: [{ type: 'ensure_space', workspaceId: '__sandbox' }]
+  };
+  const withGeometry = async () => structuredClone(live);
+  const commands = [];
+  const created = await executePinnedWorkspace(plan, '__sandbox', {
+    discover: withGeometry,
+    mutate: async (args, intent, verify) => {
+      commands.push(intent.type);
+      if (intent.type === 'ensure_space') live.spaces.push({ index: 3, uuid: 'NEW', label: '', display: 1 });
+      if (intent.type === 'label') live.spaces.at(-1).label = label;
+      if (intent.type === 'set_space_layout') live.spaces.at(-1).layout = 'float';
+      const after = await withGeometry();
+      delete after.displays[0].gridGeometry;
+      assert.ok(await verify(after));
+    }
+  });
+  assert.deepEqual(created, { __sandbox: 'NEW' });
+  assert.deepEqual(commands, ['ensure_space', 'label', 'set_space_layout']);
+});
 function fixture() {
   let live = snapshot(), checkpoint;
   const commands = [], saves = [], consumed = [];
@@ -450,14 +479,15 @@ test('an app minimum size reports the exact window and requested/actual geometry
   }),/Code \(10\).*expected.*actual.*minimum window size/);
 });
 
-test('grid position correction uses one absolute move and still confirms the entire frame', async () => {
+for (const staleAX of [false, true]) test(`grid position correction uses ${staleAX ? 'a fresh AX reference' : 'one absolute move'} and confirms the entire frame`, async () => {
   const value = snapshot();
   const config = starterConfig();
   const machine = { displayBindings: { primary: 'D' } };
   value.spaces[0] = { ...value.spaces[0], label: 'coding_solo', visible: true, windows: [10] };
   value.spaces[1].windows = [];
   value.displays[0].frame = { x: -1200, y: 100, w: 1200, h: 800 };
-  Object.assign(value.windows[0], { app: 'Code', display: 1, movable: true, resizable: true, hasAxReference: true });
+  Object.assign(value.windows[0], { app: 'Code', display: 1, movable: true, resizable: true, hasAxReference: true,
+    ...(staleAX && { axFrameUnavailable: true }) });
   config.workspaces.coding.variants.solo.layout = { type: 'canvas', regions: [{ role: 'editor', grid: '2:1:0:0:1:1' }] };
   const desired = buildDesiredState(config, compileV2(config), { kind: 'workspace', id: 'coding', mode: 'solo' }, value);
   const plan = buildExecutionPlan(value, desired, compareState(value, desired, machine));
@@ -466,6 +496,15 @@ test('grid position correction uses one absolute move and still confirms the ent
   await executePinnedWorkspace(plan, 'coding', {
     discover: async () => value,
     retryResize: async () => { retries++; },
+    moveNativePosition: async (window, x, y, intent, verify) => {
+      assert.equal(staleAX, true);
+      assert.equal(intent.positionCorrection, true);
+      assert.equal(intent.targetDisplayUuid, 'D');
+      assert.equal(intent.spaceUuid, 'A');
+      commands.push(['native_ax', window.pid, window.id, x, y]);
+      Object.assign(value.windows[0].frame, { x, y });
+      return verify(value);
+    },
     mutate: async (args, intent, verify) => {
       commands.push(args.slice(3));
       if (args[3] === '--grid') {
@@ -478,7 +517,8 @@ test('grid position correction uses one absolute move and still confirms the ent
       return verify(value);
     }
   });
-  assert.deepEqual(commands, [['--grid', '2:1:0:0:1:1'], ['--move', 'abs:-1200:100']]);
+  assert.deepEqual(commands, [['--grid', '2:1:0:0:1:1'],
+    staleAX ? ['native_ax', 100, 10, -1200, 100] : ['--move', 'abs:-1200:100']]);
   assert.equal(retries, 1);
 });
 for(const target of [{kind:'mode',id:'solo',mode:'solo'},{kind:'workspace',id:'coding',mode:'solo'}])test(`observation overlay churn preserves the ${target.kind} plan digest and app selection`,()=>{
