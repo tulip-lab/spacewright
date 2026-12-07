@@ -324,7 +324,7 @@ export async function runTransition({
         message = `${resolvedTargetLabel} adjusted · ${suffix}`;
       }
     }
-    const execution = result?.runId ? { runId: result.runId, phase: result.phase } : undefined;
+    const execution = result?.runId ? { runId: result.runId, phase: result.phase, timingsMs: result.timingsMs } : undefined;
     const reason = status === 'completed' ? undefined
       : { code: result?.errorCode || status, message: failure || message, phase: result?.phase };
 

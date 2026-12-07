@@ -7,9 +7,9 @@ import { access, stat, readFile, readdir, rm } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { buildExecutionPlan, captureWorkspace, compareState, layoutIssues, rebindSnapshotDisplays, summarizeComparison } from './lib/state-engine.mjs';
-import { compileV2, validateV2 } from './lib/config-v2.mjs';
-import { describeDisplays, resolveV3, topologyKey, validateV3, resolveModeTransition } from './lib/config-v3.mjs';
+import { buildExecutionPlan, captureWorkspace, compareState, layoutIssues, summarizeComparison } from './lib/state-engine.mjs';
+import { validateV2 } from './lib/config-v2.mjs';
+import { describeDisplays, resolveV3, topologyKey, validateV3 } from './lib/config-v3.mjs';
 import { restoreWindow, sameWindowIdentity,recoveryCandidates } from './lib/recovery.mjs';
 import { buildIdentity, hash, stableRead } from './lib/config-store.mjs';
 import { discoverFocusState, discoverState } from './lib/discovery.mjs';
@@ -17,7 +17,7 @@ import { acquireExecution, runBounded, sleep, assertExecutionAllowed } from './l
 import { durableJson, operationRecords, journalMutation } from './lib/operation-journal.mjs';
 import { consumeBudget } from './lib/execution-budget.mjs';
 import { detectMacHardware } from './lib/hardware-detection.mjs';
-import { planDesktop } from './lib/live-plan.mjs';
+import { planDesktop, resolvePlanContext } from './lib/live-plan.mjs';
 import { rememberVerifiedLayout } from './lib/space-label-history.mjs';
 import { assertReplanSelections, WINDOWS_CHANGED, WINDOWS_CHANGED_EXIT } from './lib/window-policy.mjs';
 import { assertWorkspaceSpaceContinuity } from './lib/finalization-policy.mjs';
@@ -69,20 +69,17 @@ async function context(target) {
   if (!existsSync(configFile)) throw new Error(`portable configuration not found under ${configRoot}; run “spacewright configure” first`);
   const { config: portableConfig, machine, source } = await stableRead(configFile, machineFile);
   if(portableConfig.version !== (configFile === v3ConfigFile ? 3 : 2)) throw new Error('active configuration version does not match its filename');
-  const snapshot = await discover(machine);
   const validation = portableConfig.version === 3 ? validateV3(portableConfig) : validateV2(portableConfig);
   if (!validation.valid) throw new Error(`configuration is invalid:\n${validation.errors.join('\n')}`);
-  if (portableConfig.version === 3) {
-    assertExpectedTopology(snapshot, machine);
-    const hardware = await detectMacHardware({deadline:executionDeadline,signal:cancellation.signal});
-    const resolution = flags['mode-transition'] ? resolveModeTransition(portableConfig, { machine, hardware, snapshot, mode:target.mode }) : resolveV3(portableConfig, { machine, hardware, snapshot });
-    if (flags['expected-setup'] && (resolution.setupId !== flags['expected-setup'] || resolution.hardwareProfileId !== flags['expected-hardware-profile'])) throw new Error('current display setup changed; invoke the shortcut again to replan');
-    const pinnedMachine = { ...machine, displayBindings: resolution.displayBindings };
-    delete pinnedMachine.topologyBindings;
-    return { config: resolution.v2, portableConfig, configFile, source, savedMachine: machine, machine: pinnedMachine,
-      snapshot: rebindSnapshotDisplays(snapshot, resolution.displayBindings), resolution, runtime: compileV2(resolution.v2) };
+  const snapshot = await discover(machine);
+  assertExpectedTopology(snapshot, machine);
+  const hardware = portableConfig.version === 3 ? await detectMacHardware({ deadline: executionDeadline, signal: cancellation.signal }) : null;
+  const resolved = resolvePlanContext(portableConfig, { machine, hardware, snapshot, target, displayTransition: flags['mode-transition'] });
+  if (flags['expected-setup'] && (resolved.resolution?.setupId !== flags['expected-setup']
+    || resolved.resolution.hardwareProfileId !== flags['expected-hardware-profile'])) {
+    throw new Error('current display setup changed; invoke the shortcut again to replan');
   }
-  return { config: portableConfig, portableConfig, configFile, source, machine, snapshot, resolution: null, runtime: compileV2(portableConfig) };
+  return { ...resolved, portableConfig, configFile, source, savedMachine: machine };
 }
 
 function parseTarget(values = positional) {
@@ -90,7 +87,7 @@ function parseTarget(values = positional) {
   const id = values[0];
   const mode = values[1];
   if (!id) throw new Error('target is required; use a workspace id plus mode, a mode name, or --profile=<id>');
-  if (['solo', 'wide', 'tall'].includes(id) && !mode) return { kind: 'mode', id, mode: id };
+  if (['auto', 'solo', 'wide', 'tall'].includes(id) && !mode) return { kind: 'mode', id, mode: id };
   return { kind: 'workspace', id, mode };
 }
 
@@ -105,12 +102,10 @@ function assertExpectedTopology(snapshot, machine) {
 async function livePlan(target = parseTarget(), frozen = null, snapshot = null) {
   const value = frozen ? { ...frozen, snapshot: snapshot || await discover(frozen.machine) } : await context(target);
   assertExpectedTopology(value.snapshot, value.machine);
-  const normalizedTarget = value.resolution && target.kind === 'workspace' && !target.mode
-    ? { ...target, mode: value.config.modes[value.portableConfig.hardwareProfiles[value.resolution.hardwareProfileId].setups[value.resolution.setupId].compatibilityMode] ? value.portableConfig.hardwareProfiles[value.resolution.hardwareProfileId].setups[value.resolution.setupId].compatibilityMode : null }
-    : target;
   const displayProfile = flags['mode-transition'] && !value.displayPrepared ? await transitionProfile(target.mode) : null;
-  const allowOptionalAxRecovery = Boolean(value.resolution && flags['expected-topology'] && !flags['no-reconcile']);
-  const planning = await planDesktop({ ...value, target: normalizedTarget, stateRoot, displayProfile, allowOptionalAxRecovery, signal: cancellation.signal });
+  const automatic = Boolean(value.resolution && (value.automatic || flags['expected-topology']));
+  const planning = await planDesktop({ ...value, stateRoot, displayProfile, allowOptionalAxRecovery: automatic && !flags['no-reconcile'],
+    signal: cancellation.signal });
   return { ...value, ...planning };
 }
 
@@ -176,6 +171,7 @@ async function acquireLock(runId) {
 }
 async function runCommand(args, journal, journalFile, plannedStep, attempt = 0) {
   assertNotCancelled();
+  const started = performance.now();
   const step = { ...plannedStep, attempt, status: 'running', command: ['spacewright', ...args], startedAt: new Date().toISOString() };
   journal.steps.push(step);
   if (plannedStep.action === 'display_profile') journal.effects.push({type:'display_profile',profile:args[1],attempted:true,reversible:false});
@@ -202,6 +198,7 @@ async function runCommand(args, journal, journalFile, plannedStep, attempt = 0) 
   } catch (error) { step.status = error.code === 'SPACEWRIGHT_CANCELLED' ? 'cancelled' : error.code === 'SPACEWRIGHT_TIMEOUT' ? 'timed_out' : 'failed'; step.error = error.message; throw error; }
   finally {
     step.finishedAt = new Date().toISOString();
+    step.durationMs = Math.round(performance.now() - started);
     journal.operations=await operationRecords(stateRoot,journal.runId);
     const operations=journal.operations.filter(r=>r.id);
     journal.effects=[...journal.effects.filter(e=>!operations.some(r=>r.windowId===e.windowId && r.type===e.type)),...operations];
@@ -471,14 +468,33 @@ async function repairYabai(runId, machine, { resume, coldCheckpoint, expectedSna
 }
 
 async function applyPlan(target) {
+  let phaseStarted = performance.now();
   const runId = `${Date.now()}-${randomBytes(4).toString('hex')}`;
   const build = await buildIdentity(packageRoot);
   const releaseLock = await acquireLock(runId);
   const journalFile = join(stateRoot,'runs',`${runId}.json`);
   const parentRunId = process.env.SPACEWRIGHT_TRANSITION_RUN_ID;
   const transitionRunId = /^\d+-\d+-[a-f0-9]{8}$/.test(parentRunId || '') ? parentRunId : undefined;
-  const reference = { runId, transitionRunId, journal: journalFile };
-  let journal = {formatVersion:2,runId,transitionRunId,...build,status:'preflight',phase:'preflight',createdAt:new Date().toISOString(),target,steps:[],logs:[],effects:[],exitCode:0};
+  const timingsMs = {};
+  const reference = { runId, transitionRunId, journal: journalFile, timingsMs };
+  let journal = {formatVersion:2,runId,transitionRunId,...build,status:'preflight',phase:'preflight',createdAt:new Date().toISOString(),target,steps:[],logs:[],effects:[],exitCode:0,timingsMs};
+  const finishPhase = () => {
+    const phase = journal.phase.startsWith('display_') ? 'display' : journal.phase;
+    const now = performance.now();
+    timingsMs[phase] = (timingsMs[phase] || 0) + Math.round(now - phaseStarted);
+    phaseStarted = now;
+  };
+  const enterPhase = phase => {
+    if (journal.phase === phase) return;
+    finishPhase();
+    journal.phase = phase;
+  };
+  let failedPhase;
+  const finishRun = () => {
+    finishPhase();
+    if (failedPhase) journal.phase = failedPhase;
+    journal.finishedAt = new Date().toISOString();
+  };
   try {
     await assertNoPendingServiceRecovery();
     await executionLease.trackJournal(journalFile);
@@ -499,7 +515,8 @@ async function applyPlan(target) {
       configDigest: flags['expected-config-digest'],
       snapshotId: flags['expected-snapshot-id']
     };
-    const refreshWindows = ['mode', 'workspace'].includes(target.kind) && Boolean(flags['expected-topology'])
+    const refreshWindows = ['mode', 'workspace'].includes(target.kind)
+      && Boolean(initial.resolution && (initial.automatic || flags['expected-topology']))
       && !expected.planId && !expected.configDigest && !expected.snapshotId && !flags['no-reconcile']
       && initial.plan.recovery.automaticAttempts > 0;
     if (refreshWindows) {
@@ -509,13 +526,13 @@ async function applyPlan(target) {
     if ((expected.planId && expected.planId !== initial.plan.planId)
       || (expected.configDigest && expected.configDigest !== initial.plan.configDigest)
       || (!expected.planId && expected.snapshotId && expected.snapshotId !== initial.snapshot.snapshotId)) {
-      journal.status='stale';journal.exitCode=75;journal.finishedAt=new Date().toISOString();journal.plan=initial.plan;
+      journal.status='stale';journal.exitCode=75;finishRun();journal.plan=initial.plan;
       await atomicWrite(journalFile,journal);
       return { ...reference, phase: journal.phase, stale: true, status: 'stale', exitCode: 75, expected, actual: { planId: initial.plan.planId, configDigest: initial.plan.configDigest, snapshotId: initial.snapshot.snapshotId }, plan: initial.plan, comparison: initial.comparison };
     }
     if (!initial.plan.executable) throw new Error(`plan ${initial.plan.planId} is blocked: ${initial.plan.blockers.map(describeBlocker).join(', ')}`);
     if (!initial.plan.actions.length) {
-      journal.status='completed';journal.finishedAt=new Date().toISOString();journal.plan=initial.plan;journal.after=initial.snapshot;journal.verification=initial.comparison;
+      journal.status='completed';journal.noop = true;finishRun();journal.plan=initial.plan;journal.after=initial.snapshot;journal.verification=initial.comparison;
       await atomicWrite(journalFile,journal);
       await rememberLayout(initial, initial.snapshot);
       return { ...reference, phase: journal.phase, noop: true, plan: initial.plan, comparison: initial.comparison };
@@ -529,7 +546,8 @@ async function applyPlan(target) {
       setupId: journal.setupId,
       status: 'preflight',
       phase: 'preflight',
-      createdAt: new Date().toISOString(),
+      createdAt: journal.createdAt,
+      timingsMs,
       target: initial.plan.target,
       plan: initial.plan,
       before: initial.snapshot,
@@ -562,7 +580,7 @@ async function applyPlan(target) {
         journal.layoutBefore = next.snapshot;
         await atomicWrite(journal.envelopeFile, { plan: next.plan, desired: next.desired, machine: next.machine });
       } else {
-        journal.status = 'stale'; journal.exitCode = 75; journal.finishedAt = new Date().toISOString();
+        journal.status = 'stale'; journal.exitCode = 75; finishRun();
         journal.preflight = { snapshotId: preflight.snapshot.snapshotId, planId: preflight.plan.planId, configDigest: preflight.plan.configDigest };
         journal.logs.push({ timestamp: journal.finishedAt, stream: 'system', line: 'preflight state changed after planning; no mutation was attempted' });
         await atomicWrite(journalFile, journal);
@@ -579,24 +597,24 @@ async function applyPlan(target) {
       await assertExecutionAllowed(stateRoot, executionLease.env);
       assertNotCancelled();
       journal.displayPlan = initial.plan;
-      journal.phase = 'display_started';
+      enterPhase('display_started');
       process.stderr.write('==> Display profile started\n');
       journal.exitCode = await runCommand(displayStep.command, journal, journalFile, displayStep);
       assertNotCancelled();
       if (journal.exitCode !== 0) throw Object.assign(new Error(`display preparation command failed (${journal.exitCode}); layout was not attempted`), { code: journal.exitCode === 124 ? 'SPACEWRIGHT_TIMEOUT' : journal.exitCode === 130 ? 'SPACEWRIGHT_CANCELLED' : undefined });
-      journal.phase = 'display_completed';
+      enterPhase('display_completed');
       process.stderr.write('==> Display profile completed; replan layout\n');
       await atomicWrite(journalFile, journal);
       const next = await replanAfterDisplay(initial, target);
       (journal.planRelations ||= []).push({ phase:'display',fromPlanId:initial.plan.planId,toPlanId:next.plan.planId,beforeSnapshotId:initial.snapshot.snapshotId,afterSnapshotId:next.snapshot.snapshotId });
-      journal.phase = 'layout';
+      enterPhase('layout');
       initial = next; journal.plan = next.plan; journal.layoutBefore = next.snapshot;
       await atomicWrite(journal.envelopeFile, { plan:next.plan,desired:next.desired,machine:next.machine });
       await atomicWrite(journalFile, journal);
     }
     let serviceRecovered = false;
     for(let phase=0;initial.plan.preparations.length;phase++) {
-      journal.phase = 'preparation';
+      enterPhase('preparation');
       if(phase>=4)throw new Error('adapter preparation did not satisfy layout prerequisites');
       journal.preparationPlan ||= initial.plan;
       (journal.preparationPlans ||= []).push(initial.plan);
@@ -627,12 +645,14 @@ async function applyPlan(target) {
         process.stderr.write('==> Recover yabai window references (at most one service restart)\n');
         journal.serviceRecovery = {checkpointId:runId,checkpoint:serviceCheckpointFile(runId),status:'running'};
         if (optionalWindows.length) journal.serviceRecovery.windows = optionalWindows;
+        enterPhase('service_recovery');
         await atomicWrite(journalFile,journal);
         recovery = await repairYabai(runId, initial.machine, {
           expectedSnapshot: observed || initial.snapshot,
           shouldRestart: requiredRecovery ? undefined : snapshot => optionalAxRecoveryWindows(preparations, snapshot).length > 0,
           beforeCommand: () => assertSavedConfiguration(initial)
         });
+        enterPhase('preparation');
         observed = null;
         if (recovery) {
           serviceRecovered = true; journal.serviceRecovery.status = 'completed'; journal.exitCode = 0;
@@ -666,11 +686,12 @@ async function applyPlan(target) {
       await atomicWrite(journal.envelopeFile,{plan:next.plan,desired:next.desired,machine:next.machine});
       await atomicWrite(journalFile,journal);
     }
-    journal.phase = 'layout';
+    enterPhase('layout');
     journal.exitCode = await runLayout(initial, journal, journalFile, 0, refreshWindows && !automaticReplanUsed);
     initial.sandboxGeometryRetained = journal.operations?.filter(item => item.type === 'sandbox_geometry_retained');
     assertNotCancelled();
-    if (journal.exitCode === 0) journal.phase = 'verification';
+    if (journal.exitCode !== 0) failedPhase = journal.phase;
+    enterPhase('verification');
     let verification = await livePlan(target, initial);
     assertNotCancelled();
     journal.after = verification.snapshot;
@@ -680,6 +701,7 @@ async function applyPlan(target) {
     const reconcileGeometry = journal.exitCode === 0 && !windowChange && !verification.comparison.converged
       && verification.plan.executable && verification.plan.actions.length;
     if (!automaticReplanUsed && (recoverWindowChange || reconcileGeometry) && initial.plan.recovery.automaticAttempts > 0 && !flags['no-reconcile']) {
+      enterPhase('reconciliation');
       await consumeBudget(stateRoot, 'reconciliation', { env: executionLease.env });
       const next = recoverWindowChange ? await sampleReplan(target, initial, journal.effects) : verification;
       const reconciliation = { type: 'reconciliation', status: 'running', startedAt: new Date().toISOString(),
@@ -689,10 +711,12 @@ async function applyPlan(target) {
       (journal.planRelations ||= []).push({phase:'reconciliation',fromPlanId:initial.plan.planId,toPlanId:next.plan.planId});
       await atomicWrite(journal.envelopeFile, { plan: next.plan, desired: next.desired, machine: next.machine });
       await atomicWrite(journalFile, journal);
-      journal.phase = 'reconciliation';
+      failedPhase = undefined;
       journal.exitCode = await runLayout(next, journal, journalFile, 1, false);
+      if (journal.exitCode !== 0) failedPhase = journal.phase;
       initial = next;
       initial.sandboxGeometryRetained = journal.operations?.filter(item => item.type === 'sandbox_geometry_retained');
+      enterPhase('verification');
       verification = await livePlan(target, initial);
       assertNotCancelled();
       journal.after = verification.snapshot;
@@ -709,7 +733,7 @@ async function applyPlan(target) {
     if (journal.status !== 'completed') journal.error = [...journal.logs].reverse().find(l=>l.stream==='stderr' && l.line.startsWith('SpaceWright:'))?.line
       || (!sameSelection(verification.plan, initial.plan) ? 'selected windows changed during final verification'
         : `layout verification did not converge: ${journal.verification.drifts.filter(d=>d.severity!=='warning').map(d=>d.code).join(', ')}`);
-    journal.finishedAt = new Date().toISOString();
+    finishRun();
     await atomicWrite(journalFile, journal);
     if (journal.status === 'completed') await rememberLayout(initial, journal.after, initial.sandboxGeometryRetained);
     return { ...reference, status: journal.status, phase: journal.phase, exitCode: journal.exitCode, error: journal.error,
@@ -720,7 +744,7 @@ async function applyPlan(target) {
     if (journal && journalFile) {
       const interruptedStep = [...journal.steps].reverse().find((step) => step.status === 'running');
       if (interruptedStep) interruptedStep.status = status;
-      journal.status = status; journal.exitCode = exitCode; journal.finishedAt = new Date().toISOString();
+      journal.status = status; journal.exitCode = exitCode; finishRun();
       journal.error = error.message; journal.errorCode = error.code;
       if (journal.serviceRecovery?.status === 'running') journal.serviceRecovery.status = 'failed';
       journal.logs.push({ timestamp: journal.finishedAt, stream: 'system', line: error.message });
@@ -854,8 +878,10 @@ async function main() {
   if (command === 'apply') {
     const target = parseTarget();
     if (flags['dry-run']) {
+      const started = performance.now();
       const result = await livePlan(target);
-      flags.json ? print({ dryRun: true, mutates: false, snapshot: result.snapshot, desired: result.desired, comparison: result.comparison, plan: result.plan }) : printPlan(result.plan, result.comparison);
+      const timingsMs = { preflight: Math.round(performance.now() - started) };
+      flags.json ? print({ dryRun: true, mutates: false, timingsMs, snapshot: result.snapshot, desired: result.desired, comparison: result.comparison, plan: result.plan }) : printPlan(result.plan, result.comparison);
       if (!result.plan.executable) process.exitCode = 1;
       return;
     }

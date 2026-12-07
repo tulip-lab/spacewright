@@ -22,7 +22,7 @@ export async function runWebTask(task, commands, { executable, env, activity, ap
       // apply returns a verified completion document. A zero exit code alone is insufficient.
       let completion;
       try { completion = JSON.parse(result.stdout); } catch {}
-      if (completion?.runId) (task.executions ||= []).push({ runId: completion.runId, phase: completion.phase });
+      if (completion?.runId) (task.executions ||= []).push({ runId: completion.runId, phase: completion.phase, timingsMs: completion.timingsMs });
       if (result.code !== 0 || !(completion?.noop || completion?.status === 'completed' && completion?.verification?.converged)) {
         task.exitCode ||= 1;
         task.error = completion?.error;

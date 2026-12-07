@@ -79,6 +79,103 @@ esac
   assert.deepEqual(cli.plan.preparations.map(preparation => [preparation.type, preparation.role]), [['refresh_app', 'helper']]);
 });
 
+test('automatic shortcut, direct CLI and Web share a recovery plan and guard stale previews', async context => {
+  const root = await mkdtemp(join(tmpdir(), 'spacewright-auto-parity-'));
+  const configRoot = join(root, 'config'), stateRoot = join(root, 'state'), fakeBin = join(root, 'bin');
+  await Promise.all([mkdir(configRoot), mkdir(stateRoot), mkdir(fakeBin)]);
+  const config = starterV3();
+  config.apps.dia = { name: 'Dia', match: { appNames: ['Dia'] } };
+  config.workspaces.support = {
+    name: 'Support', spaceLabel: 'support', defaultConfiguration: 'wide',
+    windows: { dia: { app: 'dia', required: false, selector: { movable: true, non_empty_title: true } } },
+    configurations: { wide: {
+      layout: { type: 'canvas', regions: [{ role: 'dia', grid: '1:2:0:0:1:1' }] },
+      runtime: { runner: 'gtd_support', runnerOptions: { mode: 'wide' } }
+    } }
+  };
+  config.hardwareProfiles.mac_mini.setups.single_wide.lanes[0].workspaceOrder.push('support');
+  await writeFile(join(configRoot, 'config.v3.json'), JSON.stringify(config));
+  await writeFile(join(stateRoot, 'machine.json'), JSON.stringify({
+    version: 2, hardwareProfile: 'mac_mini', hardwareProfileConfirmed: true,
+    displayBindings: { wide: 'D' }, topologySelections: { 'external:wide': 'single_wide' }
+  }));
+  const frame = { x: 0, y: 0, w: 1200, h: 900 };
+  const display = { index: 1, uuid: 'D', frame };
+  const window = { pid: process.pid, display: 1, role: 'AXWindow', subrole: 'AXStandardWindow',
+    'has-ax-reference': true, 'can-move': true, 'can-resize': true, 'is-visible': true };
+  const dataFile = join(root, 'desktop.json'), mutationLog = join(root, 'mutations');
+  const fixtures = {
+    displays: [display], spaces: [
+      { index: 1, uuid: 'CODING', display: 1, label: 'coding_wide', type: 'float', 'has-focus': true, 'is-visible': true },
+      { index: 2, uuid: 'SUPPORT', display: 1, label: 'support_wide', type: 'float', 'is-visible': false }
+    ], windows: [
+      { ...window, id: 10, app: 'Code', space: 1, frame },
+      { ...window, id: 21, app: 'Dia', title: 'First', space: 2, frame: { ...frame, w: 600 } },
+      { ...window, id: 22, app: 'Dia', title: '', space: 1, frame: { ...frame, x: 600, w: 600 },
+        'has-ax-reference': false, 'can-move': false, 'can-resize': false }
+    ]
+  };
+  await writeFile(dataFile, JSON.stringify(fixtures));
+  await writeFile(join(fakeBin, 'sysctl'), '#!/bin/sh\necho Macmini9,1\n', { mode: 0o755 });
+  await writeFile(join(fakeBin, 'yabai'), `#!${process.execPath}
+const fs = require('node:fs');
+const data = JSON.parse(fs.readFileSync(${JSON.stringify(dataFile)}, 'utf8'));
+const args = process.argv.slice(2);
+if (args[1] !== 'query') {
+  fs.appendFileSync(${JSON.stringify(mutationLog)}, JSON.stringify(args) + '\\n');
+  process.exit(9);
+}
+const entry = args[2].slice(2);
+if (entry === 'displays') console.log(args.length === 3 ? JSON.stringify(data.displays).slice(0, -1) : JSON.stringify(data.displays[0]));
+else console.log(JSON.stringify(data[entry]));
+`, { mode: 0o755 });
+  const server = await startServer(configRoot, stateRoot, fakeBin);
+  context.after(async () => {
+    server.child.kill('SIGTERM');
+    await new Promise(resolve => server.child.once('exit', resolve));
+    await rm(root, { recursive: true, force: true });
+  });
+  const target = { kind: 'mode', target: 'auto' };
+  const request = (path, payload) => json(server.url, path, server.token, { method: 'POST', body: JSON.stringify(payload) });
+  const cli = args => JSON.parse(execFileSync(join(packageRoot, 'bin', 'spacewright'), [...args, '--dry-run', '--json'], {
+    encoding: 'utf8', env: { ...process.env, PATH: `${fakeBin}:${process.env.PATH}`, SPACEWRIGHT_CONFIG_ROOT: configRoot, SPACEWRIGHT_STATE_ROOT: stateRoot }
+  }));
+  const { status, body: preview } = await request('/api/preview', target);
+  assert.equal(status, 200, JSON.stringify(preview));
+  const shortcut = cli(['mode', 'auto']);
+  const direct = cli(['apply', 'auto']);
+  for (const result of [shortcut, direct]) {
+    assert.equal(result.plan.planId, preview.plan.planId);
+    assert.deepEqual(result.plan.optionalAxRecovery.windows.map(window => window.id), [22]);
+    assert.equal(typeof result.timingsMs.preflight, 'number');
+  }
+  assert.equal(existsSync(mutationLog), false);
+
+  const execute = plan => request('/api/execute', { ...target, confirmed: true, expectedPlanId: plan.planId,
+    expectedConfigDigest: plan.configDigest, expectedSnapshotId: plan.snapshotId });
+  Object.assign(fixtures.windows[2], window, { title: 'Recovered', space: 2 });
+  await writeFile(dataFile, JSON.stringify(fixtures));
+  const stale = await execute(preview.plan);
+  assert.equal(stale.status, 409);
+  assert.equal(stale.body.code, 'plan_stale');
+  assert.equal(existsSync(mutationLog), false);
+
+  const noChange = (await request('/api/preview', target)).body.plan;
+  assert.deepEqual(noChange.actions, []);
+  const accepted = await execute(noChange);
+  assert.equal(accepted.status, 202, JSON.stringify(accepted.body));
+  const taskId = accepted.body.task.id;
+  let task;
+  for (let attempt = 0; attempt < 60; attempt++) {
+    task = (await json(server.url, `/api/tasks/${taskId}`, server.token)).body.task;
+    if (!['queued', 'running'].includes(task.status)) break;
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  assert.equal(task.status, 'completed', JSON.stringify(task));
+  assert.equal(typeof task.executions[0].timingsMs.preflight, 'number');
+  assert.equal(existsSync(mutationLog), false);
+});
+
 for (const scenario of ['v2-only', 'v3-only', 'both']) test(`R5 portable import/export round trip: ${scenario}`, async context => {
   const root = await mkdtemp(join(tmpdir(), 'spacewright-portable-'));
   const configRoot = join(root, 'config'), stateRoot = join(root, 'state'), fakeBin = join(root, 'bin');

@@ -99,7 +99,7 @@ if(kind==='space' && command==='--layout')data.spaces.find(s=>s.index===Number(a
 if(kind==='space' && args[2]==='--focus') {
  const index=data.spaces.find(s=>s.index===Number(args[3]) || s.label===args[3])?.index;
  if(data.delayFocusConfirmation)data.pendingFocus={index,polls:1};else data.spaces.forEach(s=>s['has-focus']=s.index===index);
- if(data.resizeNeedsFocus) {
+ if(data.resizeNeedsFocus || data.trackVisibleSpaces) {
   const target=data.spaces.find(s=>s.index===index);
   for(const space of data.spaces.filter(s=>s.display===target.display))space['is-visible']=space.index===index;
  }
@@ -261,6 +261,20 @@ for (const setupId of ['single_wide', 'single_tall', 'wide_tall', 'wide_sidecar'
     };
     setup.lanes.at(-1).workspaceOrder.push('calendar');
     setup.workspaceConfigurations.calendar = 'panel';
+    const aiApps = setupId === 'tall_sidecar' ? ['Hermes', 'Obsidian', 'ChatGPT', 'Notes'] : [];
+    if (aiApps.length) {
+      const roles = aiApps.map(app => app.toLowerCase());
+      for (const [index, role] of roles.entries()) config.apps[role] = { name: aiApps[index], match: { appNames: [aiApps[index]] } };
+      config.workspaces.ai = {
+        name: 'AI', spaceLabel: 'gtd_ai', defaultConfiguration: 'panel',
+        windows: Object.fromEntries(roles.map(role => [role, { app: role, required: true }])),
+        configurations: { panel: { layout: { type: 'canvas', regions: roles.map((role, index) => ({
+          role, grid: `2:2:${index % 2}:${Math.floor(index / 2)}:1:1`
+        })) } } }
+      };
+      setup.lanes[0].workspaceOrder.push('ai');
+      setup.workspaceConfigurations.ai = 'panel';
+    }
     const machine = { version: 2, hardwareProfile: 'mac_mini', hardwareProfileConfirmed: true,
       displayBindings: {}, displayKinds: {}, topologySelections: {} };
     const frames = {
@@ -287,6 +301,11 @@ for (const setupId of ['single_wide', 'single_tall', 'wide_tall', 'wide_sidecar'
         const editor = data.windows[0];
         editor.frame = { ...displays[0].frame, w: displays[0].frame.w / 2 };
         data.windows.push({ ...editor, id: 11, app: 'Calendar' }, { ...editor, id: 12, app: 'Reminders' });
+        if (aiApps.length) {
+          data.trackVisibleSpaces = true;
+          data.spaces.push({ index: 3, uuid: 'AI', display: 1, label: 'gtd_ai_panel', type: 'float', 'is-visible': false });
+          data.windows.push(...aiApps.map((app, index) => ({ ...editor, id: 20 + index, app })));
+        }
       });
       const parse = output => JSON.parse(output.stdout.replace(/\nSPACEWRIGHT_VERIFIED\n$/, ''));
       const preview = parse(await f.cli(['mode', 'auto', '--dry-run', '--json']));
@@ -295,7 +314,10 @@ for (const setupId of ['single_wide', 'single_tall', 'wide_tall', 'wide_sidecar'
       const applied = parse(await f.cli(['mode', 'auto']));
       assert.equal(applied.verification.converged, true);
       const journal = JSON.parse(await readFile(applied.journal, 'utf8'));
-      const [editor, calendar, reminders] = journal.after.windows;
+      assert.deepEqual(applied.timingsMs, journal.timingsMs);
+      for (const phase of ['preflight', 'layout', 'verification']) assert.ok(Number.isInteger(applied.timingsMs[phase]));
+      assert.ok(journal.steps.every(step => Number.isInteger(step.durationMs)));
+      const [editor, calendar, reminders, ...aiWindows] = journal.after.windows;
       const panel = displays.at(-1).frame;
       assert.equal(editor.space, 1);
       assert.equal(journal.after.spaces.find(space => space.focused)?.uuid, 'S');
@@ -304,8 +326,20 @@ for (const setupId of ['single_wide', 'single_tall', 'wide_tall', 'wide_sidecar'
       assert.equal(reminders.space, 2);
       assert.deepEqual(calendar.frame, { ...panel, w: panel.w / 2 });
       assert.deepEqual(reminders.frame, { ...panel, x: panel.x + panel.w / 2, w: panel.w / 2 });
+      const tall = displays[0].frame;
+      assert.deepEqual(aiWindows.map(window => window.app), aiApps);
+      for (const [index, window] of aiWindows.entries()) {
+        assert.equal(window.space, 3);
+        assert.equal(window.display, 1);
+        assert.deepEqual(window.frame, {
+          x: tall.x + index % 2 * tall.w / 2, y: tall.y + Math.floor(index / 2) * tall.h / 2,
+          w: tall.w / 2, h: tall.h / 2
+        });
+      }
       const previousCommands = await f.commands();
-      assert.equal(parse(await f.cli(['mode', 'auto'])).noop, true);
+      const repeated = parse(await f.cli(['mode', 'auto']));
+      assert.equal(repeated.noop, true);
+      assert.deepEqual(Object.keys(repeated.timingsMs), ['preflight']);
       assert.deepEqual(await f.commands(), previousCommands);
     } finally { await f.close(); }
   });
@@ -374,6 +408,9 @@ for (const scenario of ['observe', 'restart', 'still unavailable', 'partial obse
       const transition = JSON.parse((await f.cli(['transition-history'])).stdout).transitions[0];
       assert.equal(journal.transitionRunId, transition.runId);
       assert.equal(transition.execution.runId, journal.runId);
+      assert.deepEqual(transition.execution.timingsMs, journal.timingsMs);
+      assert.ok(Number.isInteger(journal.timingsMs.preparation));
+      assert.equal(Object.hasOwn(journal.timingsMs, 'service_recovery'), !observes);
       assert.equal((await f.commands()).filter(command => command[0] === '--restart-service').length, observes ? 0 : 1);
       assert.equal(journal.serviceRecovery?.status, observes ? undefined : 'completed');
       assert.equal(journal.after.spaces.find(space => space.focused).uuid, 'S');
