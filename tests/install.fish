@@ -173,6 +173,30 @@ fish --no-config "$package_root/scripts/install.fish" \
     --bin-root "$bin_root" >/dev/null
 or exit 9
 
+# Unpacked sources have no commit to compare. Verify the actual copied inputs.
+set -l unpacked_source "$test_root/unpacked"
+command mkdir -p "$unpacked_source"
+for item in lib config schemas conf.d bin configurator helpers scripts package.json package-lock.json VERSION LICENSE README.md CHANGELOG.md SECURITY.md
+    command cp -R "$package_root/$item" "$unpacked_source/"
+    or exit 50
+end
+if test -d "$package_root/node_modules/yaml"
+    command mkdir -p "$unpacked_source/node_modules"
+    command cp -R "$package_root/node_modules/yaml" "$unpacked_source/node_modules/"
+    or exit 50
+end
+set -l install_args --source-root "$unpacked_source" --prefix "$install_root" --fish-config-root "$fish_root" --bin-root "$bin_root"
+fish --no-config "$package_root/scripts/install.fish" $install_args >/dev/null
+or exit 51
+set -l previous_target (readlink "$install_root/current")
+printf '%s\n' 'Different installation source' >> "$unpacked_source/README.md"
+fish --no-config "$package_root/scripts/install.fish" $install_args >"$test_root/source-conflict.log" 2>&1
+and exit 52
+string match -q '*different source content*' (string collect <"$test_root/source-conflict.log")
+or exit 53
+test (readlink "$install_root/current") = "$previous_target"
+or exit 54
+
 set -l development_version 0.0.0-dev.install-test
 fish --no-config "$package_root/scripts/install.fish" \
     --source-root "$package_root" \

@@ -1,27 +1,82 @@
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { durableJson } from './operation-journal.mjs';
 
-// yabai Space labels are runtime state and disappear when its service restarts.
-// Completed journals provide a durable, UUID-based observation of the last
-// verified label assignment without making the consumer configuration own it.
-export async function readSpaceLabelHints(stateRoot, desired, snapshot, limit = 100) {
-  const wanted = new Set(desired.workspaces.map((workspace) => workspace.label));
-  const liveUuids = new Set(snapshot.spaces.map((space) => space.uuid).filter(Boolean));
-  const hints = {};
+const historyFile = stateRoot => join(stateRoot, 'verified-layout.json');
+
+export async function readVerifiedLayout(stateRoot) {
+  try {
+    const value = JSON.parse(await readFile(historyFile(stateRoot), 'utf8'));
+    if (value?.schemaVersion !== 1 || !Array.isArray(value.spaces)) return { spaces: [] };
+    const validSpaces = value.spaces.filter(space => typeof space?.uuid === 'string' && typeof space.label === 'string');
+    const sandbox = Array.isArray(value.sandbox?.receipts)
+      ? { ...value.sandbox, receipts: value.sandbox.receipts.filter(item => item?.identity?.processFingerprint) } : undefined;
+    return { spaces: validSpaces, sandbox, indexed: true };
+  } catch (error) {
+    if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error;
+    return { spaces: [] };
+  }
+}
+
+async function recentLabeledSpaces(stateRoot, limit) {
   let names;
   try { names = await readdir(join(stateRoot, 'runs')); }
-  catch (error) { if (error.code === 'ENOENT') return hints; throw error; }
-  const journals = names.filter((name) => /^[0-9]+-[a-f0-9]+\.json$/.test(name)).sort().reverse().slice(0, limit);
+  catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+  const journals = names.filter(name => /^[0-9]+-[a-f0-9]+\.json$/.test(name)).sort().reverse().slice(0, limit);
+  const observed = new Map();
   for (const name of journals) {
     let journal;
     try { journal = JSON.parse(await readFile(join(stateRoot, 'runs', name), 'utf8')); }
     catch { continue; }
     if (journal.status !== 'completed') continue;
     for (const space of journal.after?.spaces || []) {
-      if (!space.label || !space.uuid || !wanted.has(space.label) || !liveUuids.has(space.uuid) || hints[space.label]) continue;
-      hints[space.label] = space.uuid;
+      if (space.uuid && space.label && !space.ignoredDisplay && !observed.has(space.uuid)) {
+        observed.set(space.uuid, { uuid: space.uuid, label: space.label });
+      }
     }
-    if ([...wanted].every((label) => hints[label])) break;
+    if (observed.size >= 256) break;
   }
-  return hints;
+  return [...observed.values()];
+}
+
+// Seed the compact index from older installations once under the execution
+// lease. A verified relabel supersedes the old name for the same UUID.
+export async function rememberVerifiedLayout(stateRoot, snapshot, plan, receipts = []) {
+  const previous = await readVerifiedLayout(stateRoot);
+  const knownSpaces = previous.indexed ? previous.spaces : await recentLabeledSpaces(stateRoot, 100);
+  const observed = snapshot.spaces.filter(space => space.uuid && space.label && !space.ignoredDisplay);
+  const spaces = new Map(observed.map(space => [space.uuid, { uuid: space.uuid, label: space.label }]));
+  for (const space of knownSpaces) {
+    if (!spaces.has(space.uuid)) spaces.set(space.uuid, space);
+  }
+
+  const sandbox = plan.scope === 'mode' ? {
+    configDigest: plan.configDigest,
+    receipts: [
+      ...receipts.filter(item => item.identity?.processFingerprint),
+      ...(previous.sandbox?.configDigest === plan.configDigest ? previous.sandbox.receipts : [])
+    ].filter((item, index, all) => all.findIndex(other => other.identity.id === item.identity.id) === index).slice(0, 128)
+  } : previous.sandbox;
+  const next = { spaces: [...spaces.values()].slice(0, 256), sandbox };
+  if (!previous.indexed || JSON.stringify({ spaces: previous.spaces, sandbox: previous.sandbox }) !== JSON.stringify(next)) {
+    await durableJson(historyFile(stateRoot), { schemaVersion: 1, ...next });
+  }
+}
+
+export async function readSpaceLabelHints(stateRoot, desired, snapshot, limit = 100, layout = null) {
+  const missingLabels = new Set(desired.workspaces.map(workspace => workspace.label));
+  const unlabeled = new Set();
+  for (const space of snapshot.spaces) {
+    if (space.label) missingLabels.delete(space.label);
+    else if (space.uuid && !space.ignoredDisplay) unlabeled.add(space.uuid);
+  }
+  if (!missingLabels.size || !unlabeled.size) return {};
+
+  const index = layout || await readVerifiedLayout(stateRoot);
+  const spaces = index.indexed ? index.spaces : await recentLabeledSpaces(stateRoot, limit);
+  const hints = new Map();
+  for (const space of spaces) {
+    if (missingLabels.has(space.label) && unlabeled.has(space.uuid) && !hints.has(space.label)) hints.set(space.label, space.uuid);
+  }
+  return Object.fromEntries(hints);
 }

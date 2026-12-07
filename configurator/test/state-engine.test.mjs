@@ -65,6 +65,36 @@ test('canvas minimum size selects the declared fallback in preview and verificat
   assert.equal(validateV2(config).valid, false);
 });
 
+test('calendar pair selects a declared layout that avoids the neighboring chat window', () => {
+  const config = starterConfig();
+  for (const [key, name] of [['calendar', 'Calendar'], ['reminders', 'Reminders'], ['chat', 'Messages']]) {
+    config.apps[key] = { name, match: { appNames: [name] } };
+  }
+  config.workspaces.coding.windows = {
+    calendar: { app: 'calendar', required: true },
+    reminders: { app: 'reminders', required: true },
+    chat: { app: 'chat', required: true }
+  };
+  const fit = { group: 'calendar_pair', minWidth: 570, minHeight: 280 };
+  config.workspaces.coding.variants.solo.layout = { type: 'canvas', regions: [
+    { role: 'calendar', grid: '100:2:0:0:1:51', fit: { ...fit, fallbackGrid: '2:2:0:0:1:1' } },
+    { role: 'reminders', grid: '100:2:1:0:1:51', fit: { ...fit, fallbackGrid: '2:2:1:0:1:1' } },
+    { role: 'chat', grid: '2:1:0:1:1:1' }
+  ] };
+  for (const mode of ['wide', 'tall']) config.workspaces.coding.variants[mode].layout = config.workspaces.coding.variants.solo.layout;
+  const snapshot = fixture();
+  const window = snapshot.windows[0];
+  snapshot.windows = ['Calendar', 'Reminders', 'Messages'].map((app, i) => ({ ...window, id: 21 + i, app }));
+  const machine = { displayBindings: { primary: 'DISPLAY-PRIMARY' } };
+  const state = buildDesiredState(config, compileV2(config), { kind: 'workspace', id: 'coding', mode: 'solo' }, snapshot);
+  const comparison = compareState(snapshot, state, machine);
+  const plan = buildExecutionPlan(snapshot, state, comparison);
+  assert.equal(plan.executable, true);
+  assert.deepEqual(plan.actions.filter(action => ['calendar', 'reminders'].includes(action.role)).map(action => action.grid),
+    ['2:2:0:0:1:1', '2:2:1:0:1:1']);
+  assert.ok(!comparison.drifts.some(drift => drift.code === 'window_layout_overlap'));
+});
+
 test('an arranged individual workspace on another Space produces a focus-only plan', () => {
   const snapshot = fixture();
   snapshot.spaces[0].focused = false;

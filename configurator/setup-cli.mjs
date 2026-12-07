@@ -1,7 +1,5 @@
 #!/usr/bin/env node
 
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
 import { existsSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -22,9 +20,9 @@ import {
 } from './lib/config-v3.mjs';
 import { generationDocument, withConfigurationWrite, stableRead,atomicText } from './lib/config-store.mjs';
 import { detectMacHardware } from './lib/hardware-detection.mjs';
+import { discoverDisplays } from './lib/discovery.mjs';
 import { writeTransitionRecord } from './lib/transition-history.mjs';
 
-const execFileAsync = promisify(execFile);
 const command = process.argv[2] || 'status';
 const positional = process.argv.slice(3).filter((value) => !value.startsWith('--'));
 const flags = Object.fromEntries(process.argv.slice(3).filter((value) => value.startsWith('--')).map((value) => {
@@ -54,17 +52,13 @@ async function detectDisplays() {
     return JSON.parse(input);
   }
   if (flags.snapshot) return JSON.parse(await readFile(resolve(flags.snapshot), 'utf8'));
-  try {
-    const { stdout } = await execFileAsync('yabai', ['-m', 'query', '--displays'], { timeout: 5000, killSignal: 'SIGKILL', maxBuffer: 1_000_000 });
-    const displays = JSON.parse(stdout);
-    if (!Array.isArray(displays)) throw new Error('expected a display list');
-    return { unavailable: false, displays };
-  } catch (error) {
-    const discoveryIssue = error.killed
-      ? issue('display_query_timeout', 'yabai did not return the display list within 5 seconds. Check the yabai service.')
-      : issue('display_query_failed', `yabai display query failed: ${(error.stderr || error.message).trim()}`);
-    return { unavailable: true, displays: [], issue: discoveryIssue };
-  }
+  const snapshot = await discoverDisplays({ deadline: Date.now() + 5000 });
+  if (!snapshot.unavailable) return snapshot;
+  const code = snapshot.code === 'SPACEWRIGHT_TIMEOUT' ? 'display_query_timeout' : 'display_query_failed';
+  const message = code === 'display_query_timeout'
+    ? `yabai did not return the display list before the discovery deadline. Check the yabai service. ${snapshot.message}`
+    : `yabai display query failed: ${snapshot.message.trim()}`;
+  return { ...snapshot, issue: issue(code, message) };
 }
 
 async function inspect() {

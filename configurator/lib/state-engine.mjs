@@ -322,10 +322,10 @@ function inferUnlabeledSpace(snapshot, workspace, expectedDisplay, owners, reser
 export function compareState(snapshot, desired, machine = {}, options = {}) {
   const drifts = [];
   const matches = [];
-  const addUnavailableDia = (workspace, role, windows) => {
-    drifts.push(drift('dia_window_unavailable', desired.target.kind === 'workspace' ? 'blocker' : 'warning', workspace, {
+  const addUnavailableDia = (workspace, role, windows, partiallyAvailable = false) => {
+    drifts.push(drift('dia_window_unavailable', desired.target.kind === 'workspace' && !partiallyAvailable ? 'blocker' : 'warning', workspace, {
       role: role.role, windowIds: windows.map(window => window.id),
-      message: `GTD Support: yabai cannot access ${windows.length} Dia window(s). Run spacewright repair-yabai to recover window references.`
+      message: `GTD Support: yabai cannot access ${windows.length} Dia window(s) (${windows.map(window => window.id).join(', ')}). Run spacewright repair-yabai to recover window references.`
     }));
   };
   const bindings = options.displayBindings ?? currentDisplayBindings(snapshot, machine);
@@ -438,8 +438,8 @@ export function compareState(snapshot, desired, machine = {}, options = {}) {
         continue;
       }
       const unavailableDia = unavailableSupportWindows(snapshot, workspace, desiredWindow);
-      if (!selected.length && unavailableDia.length) {
-        addUnavailableDia(workspace, desiredWindow, unavailableDia);
+      if (unavailableDia.length) {
+        addUnavailableDia(workspace, desiredWindow, unavailableDia, selected.length > 0);
       } else if (!desiredWindow.required) {
         const unavailable = snapshot.windows.filter(window => desiredWindow.appNames.includes(window.app)
           && window.hasAxReference === false && window.frameVerified && !window.minimized && !window.sticky);
@@ -553,8 +553,10 @@ export function compareState(snapshot, desired, machine = {}, options = {}) {
           const retained = workspace.workspaceId === '__sandbox' && targetSpace?.index === window.space
             && targetSpace.layout === 'float' && hasVerifiedSandboxFrame(window, display)
             && options.sandboxGeometryRetained?.some(item => item.spaceUuid === targetSpace.uuid
-              && item.displayUuid === display.uuid && sameWindowIdentity(item.identity, window)
-              && ['x', 'y', 'w', 'h'].every(key => item.frame[key] === window.frame[key]));
+              && item.displayUuid === display.uuid && item.grid === grid && item.identity && sameWindowIdentity(item.identity, window)
+              && ['x', 'y', 'w', 'h'].every(key => item.frame?.[key] === window.frame[key]
+                && item.expectedFrame?.[key] === geometry.expected[key]
+                && item.displayFrame?.[key] === (display.gridGeometry?.frame || display.frame)[key]));
           drifts.push(retained
             ? drift('sandbox_geometry_retained', 'warning', workspace, { role: desiredWindow.role, windowId: window.id,
               message: `Sandbox: ${window.app} kept its current size after the grid resize did not take effect` })
@@ -760,7 +762,12 @@ export function layoutIssues(comparison) {
         message: drift.code === 'outlook_window_unavailable' ? `${drift.message}; Outlook was skipped`
           : `${location}: ${drift.role} was ${drift.code === 'window_match_ambiguous' ? 'ambiguous' : 'partly or fully unavailable'}` };
     }
-    if (issue) issues.set(JSON.stringify([issue.workspaceId, issue.kind, issue.role || issue.roles]), issue);
+    if (issue) {
+      const windowIds = drift.windowIds || drift.candidateWindowIds || (drift.windowId ? [drift.windowId] : []);
+      const key = JSON.stringify([issue.workspaceId, issue.kind, issue.role || issue.roles]);
+      const ids = [...new Set([...(issues.get(key)?.windowIds || []), ...windowIds])];
+      issues.set(key, ids.length ? { ...issue, windowIds: ids } : issue);
+    }
   }
   return [...issues.values()];
 }

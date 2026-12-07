@@ -142,15 +142,25 @@ function selectableDiaWindows(snapshot, workspace, role) {
   return selectRole(windows, role).eligible;
 }
 
-function diaSpaceObservation(snapshot, workspace, role, displayUuid) {
+function diaSpaceObservations(snapshot, workspace, role, displayUuid) {
   const windows = unavailableSupportWindows(snapshot, workspace, role);
-  const [first] = windows;
-  if (!first || selectableDiaWindows(snapshot, workspace, role).length || !windows.every(window =>
-    window.pid > 0 && window.processFingerprint && window.space === first.space && window.pid === first.pid)) return null;
-  const origin = snapshot.spaces.find(space => space.index === first.space && space.layout === 'float' && !space.ignoredDisplay);
-  if (!origin || snapshot.displays.find(display => display.index === origin.display)?.uuid !== displayUuid) return null;
-  const observation = boundedSpaceObservation(snapshot, workspace, role, first);
-  return observation?.returnSpaceUuid ? { ...observation, adapter: workspace.runner, windows: windows.map(identity) } : null;
+  if (!windows.length || role.cardinality !== 'many' && selectableDiaWindows(snapshot, workspace, role).length) return [];
+  const bySpace = new Map();
+  for (const window of windows) {
+    const group = bySpace.get(window.space) || [];
+    group.push(window);
+    bySpace.set(window.space, group);
+  }
+  const observations = [];
+  for (const group of bySpace.values()) {
+    const [first] = group;
+    if (first.pid <= 0 || !group.every(window => window.pid === first.pid && window.processFingerprint)) continue;
+    const origin = snapshot.spaces.find(space => space.index === first.space && space.layout === 'float' && !space.ignoredDisplay);
+    if (!origin || snapshot.displays.find(display => display.index === origin.display)?.uuid !== displayUuid) continue;
+    const observation = boundedSpaceObservation(snapshot, workspace, role, first);
+    if (observation?.returnSpaceUuid) observations.push({ ...observation, adapter: workspace.runner, windows: group.map(identity) });
+  }
+  return observations;
 }
 
 export function optionalAxRecoveryWindows(preparations, snapshot) {
@@ -163,13 +173,15 @@ export function optionalAxRecoveryWindows(preparations, snapshot) {
     const role = preparation.selection;
     if (preparation.adapter === 'gtd_support' && role.appKey === 'dia') {
       const workspace = { runner: preparation.adapter };
-      const unavailable = unavailableSupportWindows(snapshot, workspace, role);
       if (space?.layout === 'float'
         && snapshot.displays.find(display => display.index === space.display)?.uuid === preparation.displayUuid
-        && !selectableDiaWindows(snapshot, workspace, role).length
-        && preparation.windows.every(expected => unavailable.some(window =>
+        && (role.cardinality === 'many' || !selectableDiaWindows(snapshot, workspace, role).length)
+        && preparation.windows.every(expected => snapshot.windows.some(window =>
           window.space === space.index && sameWindowIdentity(expected, window)))) {
-        for (const window of preparation.windows) diaWindows.set(window.id, window);
+        const unavailable = unavailableSupportWindows(snapshot, workspace, role);
+        for (const expected of preparation.windows) {
+          if (unavailable.some(window => sameWindowIdentity(expected, window))) diaWindows.set(expected.id, expected);
+        }
       }
       continue;
     }
@@ -197,8 +209,7 @@ export function preparationsFor(snapshot,desired,{attemptedOptionalWindows=new S
   for(const workspace of desired.workspaces)for(const role of workspace.windows) {
     if(role.ownership!=='independent' && owners.get(role.appKey)!==workspace.workspaceId)continue;
     if (!attemptedOptionalWindows.has(`${workspace.workspaceId}:${role.role}:observe_space`)) {
-      const observation = diaSpaceObservation(snapshot, workspace, role, displayBindings[workspace.displayRole]);
-      if (observation) preparations.push(observation);
+      preparations.push(...diaSpaceObservations(snapshot, workspace, role, displayBindings[workspace.displayRole]));
     }
     // An AX-less Outlook window in the destination can be resized in place.
     // Avoid a focus round-trip and let Outlook verify the exact main window.

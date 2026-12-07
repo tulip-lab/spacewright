@@ -6,7 +6,7 @@ import { mkdtemp, mkdir, readFile, writeFile, rm, readdir } from 'node:fs/promis
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { starterConfig, compileV2 } from '../lib/config-v2.mjs';
-import { starterV3 } from '../lib/config-v3.mjs';
+import { starterV3, describeDisplays, topologyKey } from '../lib/config-v3.mjs';
 import { normalizeSnapshot, buildDesiredState, compareState, buildExecutionPlan } from '../lib/state-engine.mjs';
 import { selectRole } from '../lib/window-policy.mjs';
 import { discoverState } from '../lib/discovery.mjs';
@@ -246,15 +246,83 @@ for (const observeRestoresAx of [false, true]) {
   });
 }
 
-for (const scenario of ['observe', 'restart', 'still unavailable']) {
-  test(`GTD Support handles two AX-less Dia windows: ${scenario}`, async () => {
+for (const setupId of ['single_wide', 'single_tall', 'wide_tall', 'wide_sidecar', 'tall_sidecar']) {
+  test(`Auto verifies window frames, Spaces and repeat execution on ${setupId}`, async () => {
+    const config = starterV3();
+    const setup = config.hardwareProfiles.mac_mini.setups[setupId];
+    config.apps.calendar = { name: 'Calendar', match: { appNames: ['Calendar'] } };
+    config.apps.reminders = { name: 'Reminders', match: { appNames: ['Reminders'] } };
+    config.workspaces.calendar = {
+      name: 'Calendar', spaceLabel: 'calendar', defaultConfiguration: 'panel',
+      windows: { calendar: { app: 'calendar', required: true }, reminders: { app: 'reminders', required: true } },
+      configurations: { panel: { layout: { type: 'canvas', regions: [
+        { role: 'calendar', grid: '1:2:0:0:1:1' }, { role: 'reminders', grid: '1:2:1:0:1:1' }
+      ] } } }
+    };
+    setup.lanes.at(-1).workspaceOrder.push('calendar');
+    setup.workspaceConfigurations.calendar = 'panel';
+    const machine = { version: 2, hardwareProfile: 'mac_mini', hardwareProfileConfirmed: true,
+      displayBindings: {}, displayKinds: {}, topologySelections: {} };
+    const frames = {
+      wide: { x: 0, y: 0, w: 2304, h: 1296 },
+      tall: { x: -1278, y: 0, w: 1278, h: 1704 },
+      sidecar: { x: 2304, y: 0, w: 1024, h: 768 }
+    };
+    const displays = setup.match.displays.map(({ role, kind }, index) => {
+      const uuid = `DISPLAY-${role}`;
+      machine.displayBindings[role] = uuid;
+      if (kind === 'sidecar') machine.displayKinds[uuid] = kind;
+      return { index: index + 1, uuid, frame: frames[role] };
+    });
+    machine.topologySelections[topologyKey(describeDisplays({ displays }, machine))] = setupId;
+    const f = await fixture(config);
+    try {
+      f.env.SPACEWRIGHT_BANNER_DISABLE = '1';
+      await writeFile(join(f.directory, 'bin', 'sysctl'), '#!/bin/sh\necho Macmini9,1\n', { mode: 0o755 });
+      await writeFile(join(f.stateRoot, 'machine.json'), JSON.stringify(machine));
+      await f.setData(data => {
+        data.displays = displays;
+        Object.assign(data.spaces[0], { label: `coding_${setup.compatibilityMode}`, 'has-focus': true, 'is-visible': true });
+        data.spaces.push({ index: 2, uuid: 'CALENDAR', display: displays.length, label: 'calendar_panel', type: 'float', 'is-visible': displays.length > 1 });
+        const editor = data.windows[0];
+        editor.frame = { ...displays[0].frame, w: displays[0].frame.w / 2 };
+        data.windows.push({ ...editor, id: 11, app: 'Calendar' }, { ...editor, id: 12, app: 'Reminders' });
+      });
+      const parse = output => JSON.parse(output.stdout.replace(/\nSPACEWRIGHT_VERIFIED\n$/, ''));
+      const preview = parse(await f.cli(['mode', 'auto', '--dry-run', '--json']));
+      assert.equal(preview.plan.executable, true);
+      assert.deepEqual(await f.commands(), []);
+      const applied = parse(await f.cli(['mode', 'auto']));
+      assert.equal(applied.verification.converged, true);
+      const journal = JSON.parse(await readFile(applied.journal, 'utf8'));
+      const [editor, calendar, reminders] = journal.after.windows;
+      const panel = displays.at(-1).frame;
+      assert.equal(editor.space, 1);
+      assert.equal(journal.after.spaces.find(space => space.focused)?.uuid, 'S');
+      assert.deepEqual(editor.frame, displays[0].frame);
+      assert.equal(calendar.space, 2);
+      assert.equal(reminders.space, 2);
+      assert.deepEqual(calendar.frame, { ...panel, w: panel.w / 2 });
+      assert.deepEqual(reminders.frame, { ...panel, x: panel.x + panel.w / 2, w: panel.w / 2 });
+      const previousCommands = await f.commands();
+      assert.equal(parse(await f.cli(['mode', 'auto'])).noop, true);
+      assert.deepEqual(await f.commands(), previousCommands);
+    } finally { await f.close(); }
+  });
+}
+
+for (const scenario of ['observe', 'restart', 'still unavailable', 'partial observe', 'partial restart']) {
+  test(`GTD Support handles AX-less Dia windows: ${scenario}`, async () => {
+    const partial = scenario.startsWith('partial');
+    const observes = scenario.endsWith('observe');
+    const pending = partial ? [22] : [21, 22];
     const config = starterV3();
     config.apps.dia = { name: 'Dia', match: { appNames: ['Dia'] } };
     config.workspaces.support = {
       name: 'Support', spaceLabel: 'support', defaultConfiguration: 'wide',
       windows: { dia: { app: 'dia', required: false, selector: { movable: true, non_empty_title: true } } },
       configurations: { wide: {
-        activation: scenario === 'observe' ? { type: 'windowPresent', role: 'dia' } : { type: 'always' },
+        activation: observes ? { type: 'windowPresent', role: 'dia' } : { type: 'always' },
         layout: { type: 'canvas', regions: [{ role: 'dia', grid: '1:2:0:0:1:1' }] },
         runtime: { runner: 'gtd_support', runnerOptions: { mode: 'wide' } }
       } }
@@ -276,23 +344,26 @@ for (const scenario of ['observe', 'restart', 'still unavailable']) {
         data.spaces.push({ index: 2, uuid: 'ORIGIN', display: 1, label: 'other', type: 'float', 'is-visible': false });
         const dia = { ...data.windows[0], pid: process.pid, app: 'Dia', title: '', space: 2,
           'has-ax-reference': false, 'can-move': false, 'can-resize': false };
-        data.windows.push({ ...dia, id: 21 }, { ...dia, id: 22 });
+        data.windows.push({ ...dia, id: 21, ...(partial ? {
+          title: 'Browser', 'has-ax-reference': true, 'can-move': true, 'can-resize': true
+        } : {}) }, { ...dia, id: 22 });
         data.resizeNeedsFocus = true;
         data.axObservedApp = 'Dia';
       });
       const preview = result((await f.cli([...args, '--dry-run', '--json'])).stdout);
       assert.equal(preview.plan.executable, true);
       assert.equal(preview.plan.preparations.length, 1);
-      assert.deepEqual(preview.plan.preparations[0].windows.map(window => window.id), [21, 22]);
+      assert.deepEqual(preview.plan.preparations[0].windows.map(window => window.id), pending);
       assert.equal(preview.plan.preparations[0].spaceUuid, 'ORIGIN');
       const aggregate = result((await f.cli(['mode', 'auto', '--dry-run', '--json'])).stdout);
       assert.ok(aggregate.plan.warnings.some(warning => warning.code === 'dia_window_unavailable'));
-      assert.deepEqual(aggregate.plan.optionalAxRecovery.windows.map(window => window.id), [21, 22]);
+      assert.deepEqual(aggregate.plan.optionalAxRecovery.windows.map(window => window.id), pending);
       assert.deepEqual(await f.commands(), []);
-      await assert.rejects(f.cli(args), /yabai cannot access 2 Dia window/);
+      if (!partial) await assert.rejects(f.cli(args), /yabai cannot access 2 Dia window/);
+      else assert.deepEqual(aggregate.plan.selectedWindows.filter(window => window.role === 'dia').map(window => window.id), [21]);
       assert.equal((await f.commands()).some(command => command[0] === '--restart-service' || command[1] === 'window'), false);
       await f.setData(data => {
-        data.axObservation = scenario === 'observe';
+        data.axObservation = observes;
         data.axRecoveryIneffective = scenario === 'still unavailable';
         data.resizeNeedsFocus = false;
       });
@@ -300,8 +371,11 @@ for (const scenario of ['observe', 'restart', 'still unavailable']) {
       assert.equal(applied.status, 'completed');
       assert.equal(applied.verification.converged, true);
       const journal = JSON.parse(await readFile(applied.journal, 'utf8'));
-      assert.equal((await f.commands()).filter(command => command[0] === '--restart-service').length, scenario === 'observe' ? 0 : 1);
-      assert.equal(journal.serviceRecovery?.status, scenario === 'observe' ? undefined : 'completed');
+      const transition = JSON.parse((await f.cli(['transition-history'])).stdout).transitions[0];
+      assert.equal(journal.transitionRunId, transition.runId);
+      assert.equal(transition.execution.runId, journal.runId);
+      assert.equal((await f.commands()).filter(command => command[0] === '--restart-service').length, observes ? 0 : 1);
+      assert.equal(journal.serviceRecovery?.status, observes ? undefined : 'completed');
       assert.equal(journal.after.spaces.find(space => space.focused).uuid, 'S');
       const dia = journal.after.windows.filter(window => window.app === 'Dia');
       const destination = journal.after.spaces.find(space => space.label === (scenario === 'still unavailable' ? 'other' : 'support_wide'));
@@ -907,7 +981,7 @@ for (const scenario of ['verified frame', 'off-screen frame', 'failed command'])
       const frame = { x: scenario === 'off-screen frame' ? -100 : 320, y: 80, w: 750, h: 750 };
       await f.setData(data => {
         data.spaces.push({ index: 2, uuid: 'SANDBOX', display: 1, label: 'sandbox_solo', type: 'float' });
-        data.windows.push({ ...data.windows[0], id: 99, app: 'Fixed-size utility', space: 2, frame });
+        data.windows.push({ ...data.windows[0], id: 99, pid: process.pid, app: 'Fixed-size utility', space: 2, frame });
         data[scenario === 'failed command' ? 'failGridId' : 'ineffectiveGridId'] = 99;
       });
       const args = ['apply', 'solo', '--json'];
@@ -927,7 +1001,15 @@ for (const scenario of ['verified frame', 'off-screen frame', 'failed command'])
       assert.deepEqual(retained.frame, frame);
       assert.equal(journal.verification.converged, true);
       assert.deepEqual(journal.after.windows.find(window => window.id === 99).frame, frame);
-      assert.ok((await f.commands()).some(args => args[2] === '99' && args[3] === '--grid'));
+      const resizeCalls = async () => (await f.commands()).filter(args => args[2] === '99' && args[3] === '--grid').length;
+      assert.equal(await resizeCalls(), 1);
+      const repeated = JSON.parse((await f.cli(args)).stdout);
+      assert.equal(repeated.noop, true);
+      assert.equal(await resizeCalls(), 1);
+      await f.setData(data => { data.displays[0].frame.w += 40; });
+      const changed = JSON.parse((await f.cli([...args, '--dry-run'])).stdout);
+      assert.ok(changed.plan.actions.some(action => action.type === 'resize_window' && action.windowId === 99));
+      assert.equal(await resizeCalls(), 1);
     } finally { await f.close(); }
   });
 }

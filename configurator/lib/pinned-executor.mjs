@@ -129,14 +129,14 @@ async function resizeWithFocusRetry({ before, resolve, apply, query, discover, m
   }
 }
 
-export async function executePinnedWorkspace(plan,workspaceId,{discover,mutate,retryResize,retainSandboxGeometry,createdSpaces={},registerCreated=async()=>{}}) {
-  const query=discover;
+export async function executePinnedWorkspace(plan,workspaceId,{discover: discoverState,mutate,retryResize,retainSandboxGeometry,createdSpaces={},registerCreated=async()=>{}}) {
   const byId=plan.workspaces.filter(w=>w.workspaceId===workspaceId);
   const matches=byId.length?byId:plan.workspaces.filter(w=>w.runtimeId===workspaceId);
   if(matches.length!==1)throw new Error('workspace outside fixed plan or runtime id is ambiguous');
   const workspace=matches[0];
-  discover=async()=>validatePlanObjects(plan,await query(),workspace.workspaceId);
   let uuid=workspace.targetSpace?.uuid || createdSpaces[workspace.workspaceId];
+  const query = () => discoverState({ displayUuid: workspace.targetDisplay?.uuid, spaceUuid: uuid });
+  const discover = async () => validatePlanObjects(plan, await query(), workspace.workspaceId);
   let snapshot=complete(await discover());
   const display=displayFor(snapshot,workspace.targetDisplay,uuid);
   const creating=!uuid;
@@ -233,7 +233,8 @@ export async function executePinnedWorkspace(plan,workspaceId,{discover,mutate,r
               const { space, display, window } = resolve(await discover());
               if (space.layout !== 'float' || !hasVerifiedSandboxFrame(window, display)) throw error;
               await retainSandboxGeometry({ identity: expected, spaceUuid: space.uuid,
-                displayUuid: display.uuid, frame: window.frame });
+                displayUuid: display.uuid, displayFrame: display.gridGeometry?.frame || display.frame, frame: window.frame, grid: value,
+                expectedFrame: geometryMatches(window, display, { grid: value }).expected });
             }
             beforeCommand = null;
           }
@@ -247,7 +248,7 @@ export async function executePinnedWorkspace(plan,workspaceId,{discover,mutate,r
 }
 export async function executePinnedCleanup(plan,{discover,mutate}) {
   for(const action of plan.actions.filter(a=>a.type==='remove_empty_space')) {
-    const snapshot=complete(await discover());
+    const snapshot=complete(await discover({}));
     const space=spaceFor(snapshot,action.spaceUuid,[action.label]);
     const display=snapshot.displays.find(d=>d.uuid===action.displayUuid);
     if(!display || space.display!==display.index)throw new Error('cleanup display changed; replan required');
@@ -290,7 +291,8 @@ export async function executePinnedOrder(plan,{discover,mutate,createdSpaces={}}
     let previous=null;
     for(const workspace of workspaces) {
       const uuid=workspace.targetSpace?.uuid || createdSpaces[workspace.workspaceId];
-      const snapshot=complete(await discover()), display=displayFor(snapshot,workspace.targetDisplay,uuid);
+      const snapshot = complete(await discover({ displayUuid, spaceUuid: uuid }));
+      const display = displayFor(snapshot, workspace.targetDisplay, uuid);
       const space=spaceFor(snapshot,uuid,[workspace.label]);
       if(space.display!==display.index)throw new Error('order target display changed');
       if(previous) {

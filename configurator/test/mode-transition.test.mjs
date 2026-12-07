@@ -279,6 +279,23 @@ test('a transition is stopped at its safety deadline', async () => {
   }
 });
 
+test('executor timeout preserves its journal reference and failure phase', async () => {
+  const { root, stateRoot, fakeFish } = await fixture();
+  const failure = { runId: '100-deadbeef', phase: 'preparation', error: 'adapter deadline exceeded', errorCode: 'SPACEWRIGHT_TIMEOUT' };
+  try {
+    await writeFile(fakeFish, `#!/bin/sh\nprintf '%s\\n' '${JSON.stringify(failure)}'\nexit 124\n`);
+    await assert.rejects(execFileAsync(process.execPath, args(stateRoot, 'tall'), { env: {
+      ...process.env, SPACEWRIGHT_BANNER_DISABLE: '1', SPACEWRIGHT_TRANSITION_FISH: fakeFish
+    } }), error => error.code === 124);
+    const [record] = await readTransitionHistory(stateRoot);
+    assert.equal(record.status, 'timed_out');
+    assert.deepEqual(record.execution, { runId: failure.runId, phase: failure.phase });
+    assert.deepEqual(record.reason, { code: failure.errorCode, message: failure.error, phase: failure.phase });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('current setup controller pins the setup and omits physical display profiles', async () => {
   const {root,stateRoot,fakeFish,log}=await fixture();
   const env={...process.env,SPACEWRIGHT_BANNER_DISABLE:'1',SPACEWRIGHT_TRANSITION_FISH:fakeFish,FAKE_LOG:log,FAKE_DURATION:'0'};
