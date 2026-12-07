@@ -45,17 +45,20 @@ try {
     for(const sig of ['SIGTERM','SIGINT'])process.once(sig,()=>abort.abort(Object.assign(new Error('cancelled'),{code:'SPACEWRIGHT_CANCELLED'})));
     const createdFile=join(operationRoot(stateRoot,operationRunId),'created-spaces.json');
     const createdSpaces=await readJson(createdFile,{});
-    const discover=()=>discoverState(envelope.machine,{deadline,signal:abort.signal});
+    const discover = gridScope => discoverState(envelope.machine, { deadline, signal: abort.signal, gridScope });
     const discoverFocus=()=>discoverFocusState(envelope.machine,{deadline,signal:abort.signal});
     const mutate=async(arguments_,intent,verify)=>{
       await assertExecutionAllowed(stateRoot);
       const confirmsSpace = ['workspace_focus', 'resize_focus', 'resize_focus_restore',
         'preparation_focus_departure', 'preparation_focus_restore', 'remove_empty_space'].includes(intent.type);
+      const discoverPostcondition = intent.type === 'resize_window'
+        ? () => discover({ displayUuid: intent.targetDisplayUuid, spaceUuid: intent.spaceUuid })
+        : () => discover({});
       const result=await journalMutation({stateRoot,runId:operationRunId,intent:{...intent,arguments:arguments_,attempted:true},
         run:()=>runBounded('yabai',arguments_,{deadline:Math.min(deadline,Date.now()+3000),signal:abort.signal,onChild:lease.trackChild}),
         verify:async()=>confirmsSpace || intent.type === 'resize_window'
-          ? confirmPendingMutation(verify,confirmsSpace ? discoverFocus : discover,{check:()=>assertExecutionAllowed(stateRoot),poll:()=>consumeBudget(stateRoot,'confirmation')})
-          : verify(await discover())});
+          ? confirmPendingMutation(verify,confirmsSpace ? discoverFocus : discoverPostcondition,{check:()=>assertExecutionAllowed(stateRoot),poll:()=>consumeBudget(stateRoot,'confirmation')})
+          : verify(await discoverPostcondition())});
       process.stderr.write(`[MUTATION] ${JSON.stringify({...intent,attempted:true,status:'verified_success'})}\n`);
       return result;
     };
@@ -72,6 +75,8 @@ try {
       await consumeBudget(stateRoot,preparation.budget);
       const phaseDeadline=Math.min(deadline,Date.now()+preparation.phaseLimitMs);
       let relation;
+      const gridScope = preparation.type === 'outlook_native_bounds'
+        ? { displayUuid: preparation.displayUuid, spaceUuid: preparation.spaceUuid } : {};
       const check=()=>{if(abort.signal.aborted)throw abort.signal.reason;if(Date.now()>=deadline)throw Object.assign(new Error('execution deadline exceeded'),{code:'SPACEWRIGHT_TIMEOUT'});if(Date.now()>=phaseDeadline)throw preparation.type==='observe_space'?axReferenceError(preparation):Object.assign(new Error('adapter deadline exceeded'),{code:'SPACEWRIGHT_TIMEOUT'});};
       const confirmFocus = (before, uuid) => {
         const space = before.spaces.find(s => s.uuid === uuid);
@@ -89,7 +94,7 @@ try {
       // The operation record stores the input incarnation and explicit output
       // incarnations before any new immutable layout plan can be issued.
       try {
-        const before=await discover();
+        const before=await discover(gridScope);
         if (preparation.type === 'observe_space' && before.completeness === 'complete') {
           const target = before.spaces.find(space => space.uuid === preparation.spaceUuid);
           const focused = before.spaces.filter(space => space.focused && !space.ignoredDisplay);
@@ -103,12 +108,12 @@ try {
         }
         const departure=preparationDepartureCommand(preparation,before);
         if(departure)await mutate(departure[1],{type:'preparation_focus_departure',spaceUuid:preparation.departureSpaceUuid,reversible:false},confirmFocus(before,preparation.departureSpaceUuid));
-        const [exe,arguments_]=preparationCommand(preparation,departure ? await discover() : before);
+        const [exe,arguments_]=preparationCommand(preparation,departure ? await discover(gridScope) : before);
         let commandExitCode;
         try {
           await journalMutation({stateRoot,runId:operationRunId,intent:{type:'adapter_preparation',preparation,windowId:null,identity:preparation.window,reversible:false},
             run:async()=>{const result=await runBounded(exe,arguments_,{deadline:phaseDeadline,signal:abort.signal,onChild:lease.trackChild});commandExitCode=result.code;return result;},
-            verify:async()=>{relation=await verifyPreparation(preparation,{discover:()=>discoverState(envelope.machine,{deadline:phaseDeadline,signal:abort.signal}),check,poll:()=>consumeBudget(stateRoot,'confirmation')});return relation;}});
+            verify:async()=>{relation=await verifyPreparation(preparation,{discover:()=>discoverState(envelope.machine,{deadline:phaseDeadline,signal:abort.signal,gridScope}),check,poll:()=>consumeBudget(stateRoot,'confirmation')});return relation;}});
         } catch(error) {
           if (!preparation.bestEffort || commandExitCode == null || commandExitCode === 130 || abort.signal.aborted
             || Date.now() >= deadline || commandExitCode === 124
@@ -151,7 +156,7 @@ try {
     } else if(action==='pinned-postprocess') {
       const hook=envelope.plan.fixedPostprocessors.find(h=>h.name===executable);
       if(!hook)throw new Error('postprocessor outside fixed plan');
-      const snapshot=await discover();
+      const snapshot=await discover({});
       if(snapshot.completeness!=='complete')throw new Error('incomplete postprocessor discovery');
       for(const object of hook.objects) {
         const window=snapshot.windows.find(w=>w.id===object.id);

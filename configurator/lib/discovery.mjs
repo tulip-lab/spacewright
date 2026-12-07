@@ -19,7 +19,7 @@ async function runReadOnly(executable,args,{deadline=Date.now()+5000,signal}={})
     return {code:error.killed?124:error.code || 1,stdout:error.stdout || '',stderr:error.stderr || error.message};
   }
 }
-export async function discoverGridGeometry(displays,spaces,{executable='yabai',deadline=Date.now()+5000,signal,run=runReadOnly,onWindowFrames=()=>{}}={}) {
+export async function discoverGridGeometry(displays,spaces,{executable='yabai',deadline=Date.now()+5000,signal,run=runReadOnly,onWindowFrames=()=>{},gridScope=null}={}) {
   // Fixture/query providers may already supply geometry or omit native display
   // IDs. Native yabai always supplies IDs; its usable frame must be discovered.
   if(!displays.some(d=>d.id && !d.gridGeometry))return displays;
@@ -31,6 +31,8 @@ export async function discoverGridGeometry(displays,spaces,{executable='yabai',d
   if(!Array.isArray(screens))throw new Error('native display geometry is invalid');
   if(!Array.isArray(native.windows))throw new Error('native window geometry is invalid');
   onWindowFrames(native.windows);
+  const needsGrid = display => display.id && !display.gridGeometry && (!gridScope || display.uuid === gridScope.displayUuid);
+  if (!displays.some(needsGrid)) return displays;
   const config=async args=>{
     const r=await run(executable,['-m','config',...args],{deadline:Math.min(deadline,Date.now()+3000),signal});
     if(r.code)throw new Error(`grid configuration query failed: ${r.stderr}`);
@@ -48,7 +50,8 @@ export async function discoverGridGeometry(displays,spaces,{executable='yabai',d
   const defaults = await settings([]);
   const spacesByUuid = Object.create(null);
   // Bound simultaneous config queries even when many Spaces are attached.
-  const targets = spaces.filter(space => displays.some(display => display.index === space.display && display.id && !display.gridGeometry));
+  const targets = spaces.filter(space => (!gridScope || space.uuid === gridScope.spaceUuid)
+    && displays.some(display => display.index === space.display && display.id && !display.gridGeometry));
   for (let start = 0; start < targets.length; start += 4) {
     const batch = targets.slice(start, start + 4);
     const values = await Promise.all(batch.map(space => settings(['--space', String(space.index)])));
@@ -57,7 +60,7 @@ export async function discoverGridGeometry(displays,spaces,{executable='yabai',d
     }
   }
   return displays.map(display => {
-    if (!display.id || display.gridGeometry) return display;
+    if (!needsGrid(display)) return display;
     const matches = screens.filter(screen => screen.uuid.toUpperCase() === display.uuid.toUpperCase());
     if (matches.length !== 1) throw new Error('display usable frame missing or ambiguous');
     const frame = { ...matches[0].frame };
@@ -87,7 +90,13 @@ export function applyNativeWindowFrames(windows,frames) {
 function discoveryQueries(executable, deadline, signal) {
   const queryValue = async (...args) => {
     const result = await runReadOnly(executable, ['-m', 'query', ...args], { deadline: Math.min(deadline, Date.now() + 5000), signal });
-    if (result.code) throw new Error(result.stderr || `query ${args.join(' ')} failed (${result.code})`);
+    if (result.code) {
+      const timeout = result.code === 124;
+      throw Object.assign(new Error(timeout
+        ? `yabai query ${args.join(' ')} timed out`
+        : result.stderr || `yabai query ${args.join(' ')} failed (${result.code})`),
+      { code: timeout ? 'SPACEWRIGHT_TIMEOUT' : 'SPACEWRIGHT_QUERY_FAILED' });
+    }
     return JSON.parse(result.stdout);
   };
   const query = async (...args) => {
@@ -96,7 +105,20 @@ function discoveryQueries(executable, deadline, signal) {
     return value;
   };
   const queryCollection = async (plural, singular, limit) => {
-    try {return await query(`--${plural}`);} catch {}
+    let collectionError;
+    try { return await query(`--${plural}`); }
+    catch (error) {
+      if (signal?.aborted || Date.now() >= deadline) throw error;
+      collectionError = error;
+    }
+    try { return await queryIndexedCollection(plural, singular, limit); }
+    catch (error) {
+      if (signal?.aborted) throw signal.reason || error;
+      throw Object.assign(new Error(`bulk ${plural} query: ${collectionError.message}; indexed fallback: ${error.message}`),
+        { code: error.code || collectionError.code });
+    }
+  };
+  const queryIndexedCollection = async (plural, singular, limit) => {
     // Establish the endpoint independently. A failed indexed query must never
     // mean end-of-list: timeouts and malformed replies are incomplete discovery.
     const last=await queryValue(`--${plural}`,`--${singular}`,'last');
@@ -121,7 +143,8 @@ export async function discoverDisplays({ deadline = Date.now() + 10000, signal, 
     const displays = await queryCollection('displays', 'display', 16);
     return { displays, completeness: 'complete', unavailable: false };
   } catch (error) {
-    return { displays: [], completeness: 'unavailable', unavailable: true, message: error.message };
+    if (signal?.aborted) throw signal.reason || error;
+    return { displays: [], completeness: 'unavailable', unavailable: true, message: error.message, code: error.code };
   }
 }
 
@@ -137,7 +160,7 @@ export async function discoverFocusState(machine, { deadline, signal, executable
   }
 }
 
-export async function discoverState(machine = {}, { deadline = Date.now() + 15000, signal, executable = 'yabai' } = {}) {
+export async function discoverState(machine = {}, { deadline = Date.now() + 15000, signal, executable = 'yabai', gridScope = null } = {}) {
   const capturedAt = new Date().toISOString();
   const { query, queryCollection } = discoveryQueries(executable, deadline, signal);
   // Keep the authoritative collections independently settled. Displays and
@@ -152,18 +175,31 @@ export async function discoverState(machine = {}, { deadline = Date.now() + 1500
   const spaces = results[1].status === 'fulfilled' ? results[1].value : [];
   let windows = results[2].status === 'fulfilled' ? results[2].value : [];
   const missingQueries = results.slice(0, 2).flatMap((r, i) => r.status === 'rejected' ? [i ? 'spaces' : 'displays'] : []);
+  const failures = results.slice(0, 2).flatMap((result, index) => result.status === 'rejected'
+    ? [`${index ? 'spaces' : 'displays'}: ${result.reason.message}`] : []);
   let nativeFrames=null;
-  try { displays=await discoverGridGeometry(displays,spaces,{executable,deadline,signal,onWindowFrames:value=>{nativeFrames=value;}}); }
+  try { displays=await discoverGridGeometry(displays,spaces,{executable,deadline,signal,gridScope,onWindowFrames:value=>{nativeFrames=value;}}); }
   catch(error) { missingQueries.push(`grid_geometry:${error.message}`); }
   if (results[2].status === 'rejected') {
     windows = [];
-    if (!spaces.length) missingQueries.push('windows');
+    if (!spaces.length) {
+      missingQueries.push('windows');
+      failures.push(`windows: ${results[2].reason.message}`);
+    }
     else {
       const fallback = await Promise.allSettled(spaces.map((s) => query('--windows', '--space', String(s.index))));
-      fallback.forEach((r, i) => r.status === 'fulfilled' ? windows.push(...r.value) : missingQueries.push(`windows:space:${spaces[i].index}`));
+      fallback.forEach((result, index) => {
+        if (result.status === 'fulfilled') windows.push(...result.value);
+        else {
+          const query = `windows:space:${spaces[index].index}`;
+          missingQueries.push(query);
+          failures.push(`${query}: ${result.reason.message}`);
+        }
+      });
       windows = [...new Map(windows.map((w) => [w.id, w])).values()];
     }
   }
+  if (signal?.aborted) throw signal.reason || new Error('cancelled');
   const geometry=applyNativeWindowFrames(windows,nativeFrames);
   windows=geometry.windows;missingQueries.push(...geometry.missing);
   const pids = [...new Set(windows.map((w) => Number(w.pid)).filter((pid) => pid > 1))];
@@ -171,5 +207,5 @@ export async function discoverState(machine = {}, { deadline = Date.now() + 1500
   windows = windows.map((w) => ({ ...w, processFingerprint: processes.get(Number(w.pid)) || null }));
   const completeness = missingQueries.length ? (displays.length || spaces.length || windows.length ? 'partial' : 'unavailable') : 'complete';
   return normalizeSnapshot({ capturedAt, displays, spaces, windows, completeness, missingQueries,
-    ...(completeness !== 'complete' ? { message: `live yabai discovery ${completeness}; missing ${missingQueries.join(', ')}` } : {}) }, machine);
+    ...(completeness !== 'complete' ? { message: `live yabai discovery ${completeness}; missing ${missingQueries.join(', ')}${failures.length ? ` (${failures.join('; ')})` : ''}` } : {}) }, machine);
 }

@@ -82,18 +82,16 @@ after recovery, Auto reports the affected optional roles as skipped.
 GTD Support leaves untitled optional Dia windows in place, even when the role
 requires a title. They remain visible to Space-occupancy checks and are
 excluded from Sandbox. Once titled, they can participate in the normal layout.
-If no Dia window is selectable and yabai lacks references to verified Dia
-windows on the same Space and expected display, SpaceWright observes that
-Space once before applying layout. If every observed Dia window still lacks its
-AX reference and its identity and Space still match, Auto can use the same
-guarded restart within the shared recovery budget. After recovery, the normal
-title and capability selectors decide which windows to arrange. Auto reports
-Dia as skipped if still unavailable. An explicit GTD Support shortcut reports
-failure if no Dia window can be selected and yabai still lacks its references.
-For an optional multi-window role with selectable AX windows, those known windows
-can be laid out while other AX-less surfaces produce `optional_windows_unavailable`
-warnings. Required multi-window roles retain bounded AX observation and
-recovery; the Outlook mail helper follows the bounded reopen path above.
+For the multi-window Dia role, SpaceWright observes verified AX-less windows
+on each eligible source Space, including when another Dia window is already
+selectable. An observed group must have one identified process, match the
+expected display, and remain on its original Space. Auto can use one guarded
+restart for references that remain unavailable after observation. The normal
+title and capability selectors then decide which windows to arrange. The
+result identifies any Dia windows still skipped. An explicit GTD Support
+shortcut reports failure if no Dia window can be selected and references are
+still unavailable. Required multi-window roles retain bounded AX observation
+and recovery. The Outlook mail helper follows the bounded reopen path above.
 
 Preparation and layout share the active-workspace and shared-app ownership rules.
 An inactive workspace cannot take recovery away from an active owner; a role
@@ -254,7 +252,15 @@ On other setups, Sandbox tiles windows when their apps honor the grid. If a
 grid command succeeds but its resize does not take effect, Auto can retain
 that window's verified frame on the destination Space and report a warning.
 The same window must still be on the pinned Space and within the display at
-final verification.
+final verification. Later runs can reuse the observed frame while the window
+instance, Space UUID, display bounds, grid and expected frame all match.
+Verified Space labels and accepted Sandbox frames are recorded in a compact
+local index. Older completed journals seed the index when first used.
+
+Planning and final verification query full desktop geometry. During pinned
+execution, geometry checks read the affected Space's grid settings while
+focus, occupancy and ordering checks use current object identities. This
+keeps per-operation display and object validation in place.
 An unrelated window can open or close while a pinned workspace runs. Each
 layout command resolves its selected window and destination Space again.
 A changed selected identity or ownership invalidates the plan. A window opened

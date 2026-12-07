@@ -300,29 +300,36 @@ export async function runTransition({
       onOutput: (channel, value) => { process[channel].write(value); for (const line of value.split('\n')) inspectOutput(line, channel); }
     });
     if (exitCode.error) throw exitCode.error;
+    const verified = exitCode.stdout.split('\n').includes('SPACEWRIGHT_VERIFIED');
+    let result;
+    try { result = JSON.parse(exitCode.stdout.split('\n').filter(line => line !== 'SPACEWRIGHT_VERIFIED').join('\n')); }
+    catch {} // Older executors can supply only the verified marker.
     let status = 'failed';
     let message = `Transition failed${exitCode.code === null ? ` (${exitCode.signal})` : ` with status ${exitCode.code}`}`;
-    if (exitCode.code !== 0 && diagnostics.errors.length) message = diagnostics.errors.at(-1).replace(/^\[ERROR\]\s*/, '').slice(0, 240);
-    if (requestedReason === 'cancelled') { status = 'cancelled'; message = 'Transition cancelled'; }
-    else if (requestedReason === 'replaced') { status = 'replaced'; message = 'A newer mode request took over'; }
-    else if (requestedReason === 'timed_out') { status = 'timed_out'; message = `Stopped after ${Math.ceil(timeoutMs / 1000)} seconds`; }
-    let layoutIssues = [];
-    if (!requestedReason && exitCode.code === 0 && exitCode.stdout.split('\n').includes('SPACEWRIGHT_VERIFIED')) {
+    const failure = result?.error || diagnostics.errors.at(-1)?.replace(/^\[ERROR\]\s*/, '');
+    if (exitCode.code !== 0 && failure) message = failure.slice(0, 240);
+    if (requestedReason === 'replaced') { status = 'replaced'; message = 'A newer mode request took over'; }
+    else if (requestedReason === 'cancelled' || exitCode.code === 130) { status = 'cancelled'; message = 'Transition cancelled'; }
+    else if (requestedReason === 'timed_out' || exitCode.code === 124) {
+      status = 'timed_out';
+      message = failure?.slice(0, 240) || `Stopped after ${Math.ceil(timeoutMs / 1000)} seconds`;
+    }
+    const layoutIssues = Array.isArray(result?.layoutIssues) ? result.layoutIssues : [];
+    if (!requestedReason && exitCode.code === 0 && verified) {
       status = 'completed';
       message = scope === 'mode' ? `${resolvedTargetLabel} workspace is ready` : `${resolvedTargetLabel} is ready`;
-      try {
-        const result = JSON.parse(exitCode.stdout.split('\n').filter(line => line !== 'SPACEWRIGHT_VERIFIED').join('\n'));
-        if (Array.isArray(result.layoutIssues)) layoutIssues = result.layoutIssues;
-      } catch {} // The verified marker also supports compatible older executors.
       if (layoutIssues.length) {
         const skipped = layoutIssues.filter(issue => issue.kind === 'skipped');
         const suffix = skipped.length ? `${skipped.length} skipped` : `${layoutIssues.length} layout warnings`;
         message = `${resolvedTargetLabel} adjusted · ${suffix}`;
       }
     }
+    const execution = result?.runId ? { runId: result.runId, phase: result.phase } : undefined;
+    const reason = status === 'completed' ? undefined
+      : { code: result?.errorCode || status, message: failure || message, phase: result?.phase };
 
     const finishedAt = new Date().toISOString();
-    await updateState({ status, phase: message, layoutIssues, finishedAt, durationMs: Math.max(0, new Date(finishedAt).getTime() - now) });
+    await updateState({ status, phase: message, layoutIssues, layoutOutcome: result?.layoutOutcome, execution, reason, finishedAt, durationMs: Math.max(0, new Date(finishedAt).getTime() - now) });
     return { status, runId, mode, exitCode: exitCode.code };
   } catch (error) {
     rememberDiagnostic(diagnostics.errors, error.message);
@@ -390,7 +397,7 @@ async function main() {
     const result = await runTransition({ mode, packageRoot, configRoot, stateRoot,
       ...(currentSetup ? { command: `"$SPACEWRIGHT_TRANSITION_PACKAGE_ROOT/bin/spacewright" apply ${mode} ${expected} --verified-marker --json`,
         targetKey: `setup:${setupIdentity}`, hardwareContext } : {}) });
-    if (!['completed', 'duplicate'].includes(result.status)) process.exitCode = 1;
+    if (!['completed', 'duplicate'].includes(result.status)) process.exitCode = result.exitCode || 1;
   } else if (action === 'workspace') {
     const workspace = firstTarget;
     const mode = secondTarget;
@@ -408,7 +415,7 @@ async function main() {
       targetKey: `workspace:${workspace}:${setupIdentity || mode}`,
       targetLabel,
     });
-    if (!['completed', 'duplicate'].includes(result.status)) process.exitCode = 1;
+    if (!['completed', 'duplicate'].includes(result.status)) process.exitCode = result.exitCode || 1;
   } else if (action === 'cancel') {
     const result = await cancelTransition(stateRoot);
     process.stdout.write(`${JSON.stringify(result)}\n`);

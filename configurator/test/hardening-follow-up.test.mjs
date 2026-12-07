@@ -18,7 +18,7 @@ import { createAutomationMonitor } from '../lib/automation-monitor.mjs';
 import { executePreparation, optionalAxRecoveryWindows, preparationsFor } from '../lib/adapter-preparation.mjs';
 import { withConfigurationWrite,stableRead,atomicText,generationDocument } from '../lib/config-store.mjs';
 import { spawn } from 'node:child_process';
-import { readSpaceLabelHints } from '../lib/space-label-history.mjs';
+import { readSpaceLabelHints, rememberVerifiedLayout } from '../lib/space-label-history.mjs';
 import { recoveryCandidates } from '../lib/recovery.mjs';
 const machine = {displayBindings:{primary:'D'}};
 const raw = () => ({displays:[{index:1,uuid:'D',frame:{x:0,y:0,w:1000,h:800}}], spaces:[{index:1,uuid:'S',display:1,label:'coding_solo'},{index:2,uuid:'O',display:1,label:'custom_wide'},{index:3,uuid:'USER',display:1,label:'personal'}],windows:[{id:10,pid:100,app:'Code',display:1,space:1,frame:{x:0,y:0,w:1000,h:800},'can-move':true,'can-resize':true}]});
@@ -178,6 +178,16 @@ test('native grid discovery keys padding by target Space UUID independently of f
   assert.equal(targetFrame.y, 66);
   const after = await discoverGridGeometry(displays, spaces.map(space => ({ ...space, 'is-visible': space.uuid === 'B' })), { executable: 'fixture-yabai', run });
   assert.deepEqual(gridFrame(geometryForSpace(after[0], 'B'), '100:3:0:0:2:49'), targetFrame);
+  calls.length = 0;
+  const scoped = await discoverGridGeometry(displays, spaces, {
+    executable: 'fixture-yabai', run, gridScope: { displayUuid: 'D', spaceUuid: 'B' }
+  });
+  assert.deepEqual(gridFrame(geometryForSpace(scoped[0], 'B'), '100:3:0:0:2:49'), targetFrame);
+  assert.deepEqual(new Set(calls.filter(([, args]) => args.includes('--space')).map(([, args]) => args[3])), new Set(['5']));
+  assert.equal(calls.filter(([, args]) => args.includes('--space')).length, 5);
+  calls.length = 0;
+  await discoverGridGeometry(displays, spaces, { executable: 'fixture-yabai', run, gridScope: {} });
+  assert.equal(calls.filter(([, args]) => args.includes('config')).length, 0);
   await assert.rejects(discoverGridGeometry(displays,spaces,{executable:'fixture-yabai',deadline:Date.now()+5000,run:async(exe,args)=>args.at(-1)==='window_gap'?{code:1,stderr:'query unavailable'}:run(exe,args)}),/grid configuration query failed/);
   await assert.rejects(discoverGridGeometry(displays,spaces,{deadline:Date.now()+5000,run:async()=>({code:0,stdout:'[]'})}),/native display geometry is invalid/);
 });
@@ -632,6 +642,12 @@ test('completed journals recover vanished yabai labels by live Space UUID',async
     const comparison=compareState(snapshot,desired,machine,{spaceLabelHints:hints});
     assert.ok(comparison.drifts.some(d=>d.code==='space_label_missing' && d.spaceUuid==='S'));
     assert.ok(!comparison.drifts.some(d=>d.code==='space_missing'));
+    const verified = { ...snapshot, spaces: snapshot.spaces.map(space => ({ ...space, label: 'coding_solo' })) };
+    await rememberVerifiedLayout(root, verified, { scope: 'workspace' });
+    await rm(join(root, 'runs'), { recursive: true });
+    assert.deepEqual(await readSpaceLabelHints(root, desired, snapshot), hints);
+    await rememberVerifiedLayout(root, { ...verified, spaces: [{ ...verified.spaces[0], label: 'different' }] }, { scope: 'workspace' });
+    assert.deepEqual(await readSpaceLabelHints(root, desired, snapshot), {});
   } finally { await rm(root,{recursive:true,force:true}); }
 });
 test('pinned resize reuses the initial discovery and rechecks after each command', async () => {

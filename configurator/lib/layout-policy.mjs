@@ -88,15 +88,29 @@ export function fitGroups(layout, roles, display) {
     regions.push(region);
     groups.set(region.fit.group, regions);
   }
+  const fixed = layout.filter(region => !region.fit?.group && roles[region.role]?.length === 1
+    && !region.fit?.fallbackGrid && !region.expandWhenAbsent && !region.move_abs && !region.resize_abs)
+    .map(region => ({
+      role: region.role,
+      frame: fittedFrame(gridFrame(display, region.grid), region.fit)
+    })).filter(region => region.frame);
   const result = new Map();
   for (const regions of groups.values()) {
-    const fits = alternate => {
+    const evaluate = alternate => {
       const frames = regions.map(region => fittedFrame(gridFrame(display, alternate ? region.fit.fallbackGrid : region.grid), region.fit));
-      return frames.every((frame, index) => frameFits(frame, regions[index].fit))
+      const fits = frames.every((frame, index) => frameFits(frame, regions[index].fit))
         && frames.every((frame, index) => frames.slice(0, index).every((other, otherIndex) => !frameOverlap(frame, other)
-          || overlapAllowed(regions, regions[index].role, regions[otherIndex].role)));
+          || overlapAllowed(layout, regions[index].role, regions[otherIndex].role)));
+      if (!fits) return Infinity;
+      return frames.reduce((area, frame, index) => area + fixed.reduce((sum, other) => {
+        const overlap = frameOverlap(frame, other.frame);
+        return overlap && !overlapAllowed(layout, regions[index].role, other.role)
+          ? sum + overlap.width * overlap.height : sum;
+      }, 0), 0);
     };
-    const choice = fits(false) ? 'normal' : fits(true) ? 'fallback' : 'unavailable';
+    const normal = evaluate(false);
+    const fallback = normal === 0 ? Infinity : evaluate(true);
+    const choice = fallback < normal ? 'fallback' : Number.isFinite(normal) ? 'normal' : 'unavailable';
     for (const region of regions) result.set(region.role, choice);
   }
   return result;

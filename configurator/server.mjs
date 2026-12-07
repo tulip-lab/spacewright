@@ -14,7 +14,7 @@ import YAML from 'yaml';
 import { compileSkhd, compileV2, migrateV1, starterConfig, validateV2 } from './lib/config-v2.mjs';
 import { compileV3, confirmDisplaySetup, confirmedSetupFor, currentDisplayBindings, describeDisplays, matchingSetups, migrateV2ToV3, resolveV3, resolveSetupDisplayBindings, rememberTopologyBindings, selectHardwareProfile, setupBindingStatus, starterV3, topologyKey, validateV3 } from './lib/config-v3.mjs';
 import { detectMacHardware } from './lib/hardware-detection.mjs';
-import { buildDesiredState, captureWorkspace, compareState, rebindSnapshotDisplays } from './lib/state-engine.mjs';
+import { captureWorkspace, rebindSnapshotDisplays } from './lib/state-engine.mjs';
 import { planDesktop } from './lib/live-plan.mjs';
 import { generationDocument, verifyRuntimeDocument, withConfigurationWrite, stableRead,atomicText, hash } from './lib/config-store.mjs';
 import { discoverDisplays, discoverState } from './lib/discovery.mjs';
@@ -23,7 +23,6 @@ import { runWebTask, cancelWebTask } from './lib/task-coordinator.mjs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createAutomationMonitor, displayTopology } from './lib/automation-monitor.mjs';
 import { clearTransitionHistory, readTransitionHistory } from './lib/transition-history.mjs';
-import { readSpaceLabelHints } from './lib/space-label-history.mjs';
 
 const execFileAsync = promisify(execFile);
 const args = Object.fromEntries(process.argv.slice(2).map((arg) => arg.split('=', 2)));
@@ -295,7 +294,7 @@ async function commandCheck(command, args = ['--version']) {
 }
 
 function taskView(task) {
-  return { id: task.id, kind: task.kind, target: task.target, mode: task.mode, status: task.status, createdAt: task.createdAt, startedAt: task.startedAt, finishedAt: task.finishedAt, exitCode: task.exitCode, layoutIssues: task.layoutIssues || [], logs: task.logs.slice(-300) };
+  return { id: task.id, kind: task.kind, target: task.target, mode: task.mode, status: task.status, createdAt: task.createdAt, startedAt: task.startedAt, finishedAt: task.finishedAt, exitCode: task.exitCode, error: task.error, executions: task.executions, layoutOutcome: task.layoutOutcome, layoutIssues: task.layoutIssues || [], logs: task.logs.slice(-300) };
 }
 
 function appendTaskLog(task, line) {
@@ -755,10 +754,12 @@ async function api(request, response, url) {
     let reconciliation = null;
     if (validation.valid && !snapshot.unavailable && inferredMode && config?.modes?.[inferredMode] && snapshot.completeness === 'complete') {
       const current = v3Resolution ? rebindSnapshotDisplays(snapshot, displayBindings) : snapshot;
-      let desired = buildDesiredState(config, compileV2(config), { kind: 'mode', id: inferredMode, mode: inferredMode }, current);
-      const spaceLabelHints = await readSpaceLabelHints(stateRoot, desired, current);
-      if (Object.keys(spaceLabelHints).length) desired = buildDesiredState(config, compileV2(config), { kind: 'mode', id: inferredMode, mode: inferredMode }, current, { spaceLabelHints });
-      reconciliation = compareState(current, desired, machine, { spaceLabelHints, displayBindings });
+      const pinnedMachine = { ...machine, displayBindings };
+      if (v3Resolution) delete pinnedMachine.topologyBindings;
+      const target = { kind: 'mode', id: inferredMode, mode: inferredMode };
+      ({ comparison: reconciliation } = await planDesktop({
+        config, runtime: compileV2(config), target, snapshot: current, machine: pinnedMachine, stateRoot
+      }));
     }
     const runsRoot = join(stateRoot, 'runs');
     const runFiles = existsSync(runsRoot) ? (await readdir(runsRoot)).filter((name) => /^[0-9]+-[a-f0-9]{8}\.json$/.test(name)).sort().reverse().slice(0, 10) : [];
@@ -766,7 +767,7 @@ async function api(request, response, url) {
     for (const name of runFiles) {
       try {
         const run = JSON.parse(await readFile(join(runsRoot, name), 'utf8'));
-        recentRuns.push({ runId: run.runId, status: run.status, target: run.target, createdAt: run.createdAt, finishedAt: run.finishedAt || null, exitCode: run.exitCode ?? null, planId: run.plan?.planId || null });
+        recentRuns.push({ runId: run.runId, status: run.status, target: run.target, createdAt: run.createdAt, finishedAt: run.finishedAt || null, exitCode: run.exitCode ?? null, phase: run.phase, transitionRunId: run.transitionRunId, error: run.error, planId: run.plan?.planId || null });
       } catch {}
     }
     const recentTransitions = await readTransitionHistory(stateRoot, 10);

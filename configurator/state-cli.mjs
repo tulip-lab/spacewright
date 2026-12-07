@@ -18,6 +18,7 @@ import { durableJson, operationRecords, journalMutation } from './lib/operation-
 import { consumeBudget } from './lib/execution-budget.mjs';
 import { detectMacHardware } from './lib/hardware-detection.mjs';
 import { planDesktop } from './lib/live-plan.mjs';
+import { rememberVerifiedLayout } from './lib/space-label-history.mjs';
 import { assertReplanSelections, WINDOWS_CHANGED, WINDOWS_CHANGED_EXIT } from './lib/window-policy.mjs';
 import { assertWorkspaceSpaceContinuity } from './lib/finalization-policy.mjs';
 import { assertYabaiUnresponsive, createLabelCheckpoint, labelRecoveryPreview, recoverUnresponsiveYabai,
@@ -410,7 +411,9 @@ async function assertRecoveryConfiguration(baseline) {
   }
 }
 
-async function rememberLabelCheckpoint(context, snapshot) {
+async function rememberLayout(context, snapshot, receipts) {
+  try { await rememberVerifiedLayout(stateRoot, snapshot, context.plan, receipts); }
+  catch (error) { process.stderr.write(`[WARN] Verified layout observations unavailable: ${error.message}\n`); }
   let checkpoint;
   try { checkpoint = createLabelCheckpoint(snapshot, hash(context.source)); }
   catch { return; } // Topologies with no safe label snapshot cannot seed cold recovery.
@@ -472,7 +475,10 @@ async function applyPlan(target) {
   const build = await buildIdentity(packageRoot);
   const releaseLock = await acquireLock(runId);
   const journalFile = join(stateRoot,'runs',`${runId}.json`);
-  let journal = {formatVersion:2,runId,...build,status:'preflight',phase:'preflight',createdAt:new Date().toISOString(),target,steps:[],logs:[],effects:[],exitCode:0};
+  const parentRunId = process.env.SPACEWRIGHT_TRANSITION_RUN_ID;
+  const transitionRunId = /^\d+-\d+-[a-f0-9]{8}$/.test(parentRunId || '') ? parentRunId : undefined;
+  const reference = { runId, transitionRunId, journal: journalFile };
+  let journal = {formatVersion:2,runId,transitionRunId,...build,status:'preflight',phase:'preflight',createdAt:new Date().toISOString(),target,steps:[],logs:[],effects:[],exitCode:0};
   try {
     await assertNoPendingServiceRecovery();
     await executionLease.trackJournal(journalFile);
@@ -505,18 +511,19 @@ async function applyPlan(target) {
       || (!expected.planId && expected.snapshotId && expected.snapshotId !== initial.snapshot.snapshotId)) {
       journal.status='stale';journal.exitCode=75;journal.finishedAt=new Date().toISOString();journal.plan=initial.plan;
       await atomicWrite(journalFile,journal);
-      return { stale: true, status: 'stale', exitCode: 75, expected, actual: { planId: initial.plan.planId, configDigest: initial.plan.configDigest, snapshotId: initial.snapshot.snapshotId }, plan: initial.plan, comparison: initial.comparison };
+      return { ...reference, phase: journal.phase, stale: true, status: 'stale', exitCode: 75, expected, actual: { planId: initial.plan.planId, configDigest: initial.plan.configDigest, snapshotId: initial.snapshot.snapshotId }, plan: initial.plan, comparison: initial.comparison };
     }
     if (!initial.plan.executable) throw new Error(`plan ${initial.plan.planId} is blocked: ${initial.plan.blockers.map(describeBlocker).join(', ')}`);
     if (!initial.plan.actions.length) {
       journal.status='completed';journal.finishedAt=new Date().toISOString();journal.plan=initial.plan;journal.after=initial.snapshot;journal.verification=initial.comparison;
       await atomicWrite(journalFile,journal);
-      await rememberLabelCheckpoint(initial, initial.snapshot);
-      return { noop: true, plan: initial.plan, comparison: initial.comparison };
+      await rememberLayout(initial, initial.snapshot);
+      return { ...reference, phase: journal.phase, noop: true, plan: initial.plan, comparison: initial.comparison };
     }
     journal = {
       formatVersion: 2,
       runId,
+      transitionRunId,
       ...build,
       configSourceSha256: journal.configSourceSha256,
       setupId: journal.setupId,
@@ -559,7 +566,7 @@ async function applyPlan(target) {
         journal.preflight = { snapshotId: preflight.snapshot.snapshotId, planId: preflight.plan.planId, configDigest: preflight.plan.configDigest };
         journal.logs.push({ timestamp: journal.finishedAt, stream: 'system', line: 'preflight state changed after planning; no mutation was attempted' });
         await atomicWrite(journalFile, journal);
-        return { runId, status: journal.status, exitCode: journal.exitCode, plan: initial.plan, journal: journalFile, stale: journal.preflight };
+        return { ...reference, phase: journal.phase, status: journal.status, exitCode: journal.exitCode, plan: initial.plan, stale: journal.preflight };
       }
     }
     journal.status = 'running';
@@ -697,27 +704,31 @@ async function applyPlan(target) {
     }
     journal.status = journal.exitCode === 0 && journal.verification.converged && sameSelection(verification.plan, initial.plan) ? 'completed' : 'failed';
     if (journal.status === 'failed' && journal.exitCode === 0) journal.exitCode = 1;
-    if (journal.status === 'failed') journal.error = [...journal.logs].reverse().find(l=>l.stream==='stderr' && l.line.startsWith('SpaceWright:'))?.line
+    if (journal.exitCode === 124) journal.status = 'timed_out';
+    if (journal.exitCode === 130) journal.status = 'cancelled';
+    if (journal.status !== 'completed') journal.error = [...journal.logs].reverse().find(l=>l.stream==='stderr' && l.line.startsWith('SpaceWright:'))?.line
       || (!sameSelection(verification.plan, initial.plan) ? 'selected windows changed during final verification'
         : `layout verification did not converge: ${journal.verification.drifts.filter(d=>d.severity!=='warning').map(d=>d.code).join(', ')}`);
     journal.finishedAt = new Date().toISOString();
     await atomicWrite(journalFile, journal);
-    if (journal.status === 'completed') await rememberLabelCheckpoint(initial, journal.after);
-    return { runId, status: journal.status, exitCode: journal.exitCode, error:journal.error, plan: initial.plan, verification: journal.verification, journal: journalFile };
+    if (journal.status === 'completed') await rememberLayout(initial, journal.after, initial.sandboxGeometryRetained);
+    return { ...reference, status: journal.status, phase: journal.phase, exitCode: journal.exitCode, error: journal.error,
+      plan: initial.plan, verification: journal.verification };
   } catch (error) {
     const status = error.code === 'SPACEWRIGHT_CANCELLED' ? 'cancelled' : error.code === 'SPACEWRIGHT_TIMEOUT' ? 'timed_out' : 'failed';
     const exitCode = status === 'cancelled' ? 130 : status === 'timed_out' ? 124 : 1;
     if (journal && journalFile) {
       const interruptedStep = [...journal.steps].reverse().find((step) => step.status === 'running');
       if (interruptedStep) interruptedStep.status = status;
-      journal.status = status; journal.exitCode = exitCode; journal.finishedAt = new Date().toISOString(); journal.error = error.message;
+      journal.status = status; journal.exitCode = exitCode; journal.finishedAt = new Date().toISOString();
+      journal.error = error.message; journal.errorCode = error.code;
       if (journal.serviceRecovery?.status === 'running') journal.serviceRecovery.status = 'failed';
       journal.logs.push({ timestamp: journal.finishedAt, stream: 'system', line: error.message });
       try { await atomicWrite(journalFile, journal); }
       catch (writeError) { process.stderr.write(`terminal journal write failed: ${writeError.message}; run=${runId} status=${status}\n`); }
     }
     if (status === 'failed' && !journal) throw error;
-    return { runId, status, exitCode, error: error.message, journal: journalFile };
+    return { ...reference, status, phase: journal.phase, exitCode, error: error.message, errorCode: error.code };
 
   } finally {
     await releaseLock();
@@ -852,6 +863,8 @@ async function main() {
     if (result.error) process.stderr.write(`[ERROR] ${result.error}\n`);
     if (result.noop || result.status === 'completed') {
       result.layoutIssues = layoutIssues(result.verification || result.comparison);
+      result.layoutOutcome = result.layoutIssues.some(issue => issue.kind === 'skipped') ? 'verified_with_skips'
+        : result.layoutIssues.length ? 'verified_with_warnings' : 'verified';
       for (const issue of result.layoutIssues) process.stderr.write(`[WARN] ${issue.message}\n`);
     }
     const label = result.status === 'completed' ? 'OK' : result.status === 'stale' ? 'STALE' : 'FAIL';

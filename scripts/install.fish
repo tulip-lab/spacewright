@@ -103,7 +103,13 @@ for required in lib config schemas conf.d bin configurator helpers package.json 
     end
 end
 
+set -l source_items lib config schemas conf.d bin configurator helpers scripts package.json package-lock.json LICENSE README.md CHANGELOG.md SECURITY.md
+set -l digest_script "$package_root/scripts/install-source-digest.mjs"
+set -l source_digest (command node "$digest_script" "$source_root" "$source_root" $source_items)
+or exit 1
+
 command mkdir -p "$prefix/releases" "$fish_config_root/conf.d" "$bin_root"
+or exit 1
 printf '%s\n' spacewright-install-root-v1 > "$install_marker"
 
 if test -e "$release_root"
@@ -111,11 +117,17 @@ if test -e "$release_root"
         echo "spacewright install: refusing to reuse unrecognized release $release_root" >&2
         exit 1
     end
-    if test -n "$source_commit"
-        if not test -f "$release_root/SOURCE_COMMIT"; or test (string trim < "$release_root/SOURCE_COMMIT") != "$source_commit"
-            echo "spacewright install: $package_version already exists with different or unknown source; select a new immutable version" >&2
-            exit 1
-        end
+    set -l installed_digest
+    if test -f "$release_root/SOURCE_DIGEST"
+        set installed_digest (string trim < "$release_root/SOURCE_DIGEST")
+    else
+        # Older installations did not store a digest. Compare their copied inputs.
+        set installed_digest (command node "$digest_script" "$release_root" "$source_root" $source_items)
+        or exit 1
+    end
+    if test "$installed_digest" != "$source_digest"
+        echo "spacewright install: $package_version already exists with different source content; select a new immutable version" >&2
+        exit 1
     end
 else
     set -l staging_root "$prefix/.staging-$fish_pid-$package_version"
@@ -123,7 +135,7 @@ else
     command mkdir -p "$staging_root"
     or exit 1
 
-    for item in lib config schemas conf.d bin configurator helpers scripts package.json package-lock.json VERSION LICENSE README.md CHANGELOG.md SECURITY.md
+    for item in $source_items
         if test -e "$source_root/$item"
             command cp -R "$source_root/$item" "$staging_root/"
             or begin
@@ -153,6 +165,13 @@ else
         end
     end
 
+    set -l staged_digest (command node "$digest_script" "$staging_root" "$source_root" $source_items)
+    if test "$staged_digest" != "$source_digest"
+        echo 'spacewright install: source changed while copying; retry from a stable source' >&2
+        command rm -rf "$staging_root"
+        exit 1
+    end
+    printf '%s\n' "$source_digest" > "$staging_root/SOURCE_DIGEST"
     # --version names the immutable installed artifact, so its reported version
     # must match the release directory even for local development builds.
     printf '%s\n' "$package_version" > "$staging_root/VERSION"
@@ -184,8 +203,12 @@ else
         end
     end
     printf '%s\n' "$package_version" > "$staging_root/.spacewright-release"
-    command mv "$staging_root" "$release_root"
-    or exit 1
+    # rename refuses an already-published directory instead of nesting staging inside it.
+    command node -e 'require("node:fs").renameSync(process.argv[1], process.argv[2])' -- "$staging_root" "$release_root"
+    or begin
+        command rm -rf "$staging_root"
+        exit 1
+    end
 end
 
 command ln -sfn "$release_root" "$current_link"

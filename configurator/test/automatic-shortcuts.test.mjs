@@ -62,7 +62,9 @@ for (const setupId of ['single_wide', 'single_tall', 'wide_sidecar', 'tall_sidec
     const spaces=displays.map(d=>({index:d.index,uuid:`S${d.index}`,display:d.index,label:'',type:'float',windows:[],'has-focus':d.index===1}));
     await writeFile(join(configRoot,'config.v3.json'),JSON.stringify(config));
     await writeFile(join(stateRoot,'machine.json'),JSON.stringify(machine));
-    await writeFile(join(fakeBin,'yabai'),`#!${process.execPath}\nconst a=process.argv.slice(2);if(a[1]==='query'){if(a[2]==='--displays')console.log(${JSON.stringify(JSON.stringify(displays))});else if(a[2]==='--spaces')console.log(a.length>3?${JSON.stringify(JSON.stringify(spaces[0]))}:${JSON.stringify(JSON.stringify(spaces))});else if(a[2]==='--windows')console.log('[]');else process.exit(1);}else if(a[1]==='config')console.log('0');else process.exit(99);\n`);
+    const bulk = JSON.stringify(displays);
+    const bulkResponse = setupId === 'single_wide' ? bulk.slice(0, -1) : bulk;
+    await writeFile(join(fakeBin,'yabai'),`#!${process.execPath}\nconst a=process.argv.slice(2);const displays=${bulk};if(a[1]==='query'){if(a[2]==='--displays')console.log(a.length===3?${JSON.stringify(bulkResponse)}:JSON.stringify(a[4]==='last'?displays.at(-1):displays[Number(a[4])-1]));else if(a[2]==='--spaces')console.log(a.length>3?${JSON.stringify(JSON.stringify(spaces[0]))}:${JSON.stringify(JSON.stringify(spaces))});else if(a[2]==='--windows')console.log('[]');else process.exit(1);}else if(a[1]==='config')console.log('0');else process.exit(99);\n`);
     await chmod(join(fakeBin,'yabai'),0o755);
     const env={...process.env,PATH:`${fakeBin}:${process.env.PATH}`,SPACEWRIGHT_CONFIG_ROOT:configRoot,SPACEWRIGHT_STATE_ROOT:stateRoot};
     const run=async args=>exec(cli,args,{env,maxBuffer:4e6});

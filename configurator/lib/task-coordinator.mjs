@@ -22,10 +22,17 @@ export async function runWebTask(task, commands, { executable, env, activity, ap
       // apply returns a verified completion document. A zero exit code alone is insufficient.
       let completion;
       try { completion = JSON.parse(result.stdout); } catch {}
-      if (result.code !== 0 || !(completion?.noop || completion?.status === 'completed' && completion?.verification?.converged)) { task.exitCode ||= 1; break; }
+      if (completion?.runId) (task.executions ||= []).push({ runId: completion.runId, phase: completion.phase });
+      if (result.code !== 0 || !(completion?.noop || completion?.status === 'completed' && completion?.verification?.converged)) {
+        task.exitCode ||= 1;
+        task.error = completion?.error;
+        break;
+      }
+      if (completion.layoutOutcome) task.layoutOutcome = completion.layoutOutcome;
       if (Array.isArray(completion.layoutIssues)) (task.layoutIssues ||= []).push(...completion.layoutIssues);
     }
-    task.status = task.cancelRequested ? 'cancelled' : task.exitCode === 0 ? 'completed' : 'failed';
+    task.status = task.cancelRequested || task.exitCode === 130 ? 'cancelled'
+      : task.exitCode === 124 ? 'timed_out' : task.exitCode === 0 ? 'completed' : 'failed';
   } catch (error) {
     task.status = error.code === 'SPACEWRIGHT_CANCELLED' ? 'cancelled' : error.code === 'SPACEWRIGHT_TIMEOUT' ? 'timed_out' : 'failed';
     task.exitCode = task.status === 'cancelled' ? 130 : task.status === 'timed_out' ? 124 : 1;
