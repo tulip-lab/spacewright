@@ -1,5 +1,5 @@
 import { sameWindowIdentity } from './recovery.mjs';
-import { hasVerifiedSandboxFrame, windowOccupiesSpace } from './finalization-policy.mjs';
+import { hasVerifiedSandboxFrame, spaceProtectsCleanup, windowOccupiesSpace } from './finalization-policy.mjs';
 import { selectorResult,assertWindowCensus,WINDOWS_CHANGED } from './window-policy.mjs';
 import { geometryMatches } from './state-engine.mjs';
 import { geometryForSpace } from './grid-geometry.mjs';
@@ -13,6 +13,18 @@ export async function confirmPendingMutation(verify, discover, {poll, check, del
       await poll();await delay(100);
     }
   }
+}
+
+export function confirmDesktopMutation(verify, discover, options) {
+  return confirmPendingMutation(async snapshot => {
+    if (snapshot.completeness === 'complete') {
+      const result = await verify(complete(snapshot));
+      if (result) return result;
+    }
+    throw Object.assign(new Error(snapshot.completeness === 'complete'
+      ? 'mutation postcondition did not settle'
+      : `mutation confirmation discovery incomplete: ${snapshot.message}`), { code: 'SPACEWRIGHT_SPACE_PENDING' });
+  }, discover, options);
 }
 
 function complete(snapshot) {
@@ -102,6 +114,16 @@ function resizeFocusContext(snapshot, space) {
   return { target, returnTo };
 }
 
+function geometryError(expected, result) {
+  const positionMismatch = result.delta?.x > 2 || result.delta?.y > 2;
+  const sizeMismatch = result.delta?.w > 2 || result.delta?.h > 2;
+  const kind = positionMismatch && sizeMismatch ? 'position and size mismatch'
+    : positionMismatch ? 'position mismatch' : sizeMismatch ? 'size mismatch (check the application minimum window size)' : 'unverified geometry';
+  return Object.assign(new Error(`window geometry postcondition failed for ${expected.app} (${expected.id}): expected ${JSON.stringify(result.expected)}, actual ${JSON.stringify(result.actual)}; ${kind}`), {
+    code: 'SPACEWRIGHT_GEOMETRY_PENDING', positionOnly: positionMismatch && !sizeMismatch
+  });
+}
+
 async function resizeWithFocusRetry({ before, resolve, apply, query, discover, mutate, retry, keepFocus }, allowFocusRetry) {
   try {
     await apply(before);
@@ -143,10 +165,18 @@ export async function executePinnedWorkspace(plan,workspaceId,{discover: discove
   if(creating) {
     if(!plan.actions.some(a=>a.type==='ensure_space' && a.workspaceId===workspace.workspaceId) || snapshot.spaces.some(s=>s.label===workspace.label))throw new Error('unplanned Space creation; replan required');
     const before=new Set(snapshot.spaces.map(s=>s.uuid));
-    await mutate(['-m','space','--create',String(display.index)],{type:'ensure_space',workspaceId:workspace.workspaceId,targetDisplayUuid:display.uuid,reversible:false},s=>{const added=s.spaces.filter(x=>!before.has(x.uuid));return added.length===1 && added[0].display===display.index?{createdSpaceUuid:added[0].uuid,targetDisplayUuid:display.uuid}:false;});
+    let confirmedUuid;
+    await mutate(['-m','space','--create',String(display.index)],{type:'ensure_space',workspaceId:workspace.workspaceId,targetDisplayUuid:display.uuid,reversible:false},s=>{
+      const target=displayFor(s,workspace.targetDisplay);
+      const added=s.spaces.filter(x=>!before.has(x.uuid));
+      if (!added.length) return false;
+      if (added.length!==1 || added[0].display!==target.index) throw new Error('created Space is ambiguous; replan required');
+      confirmedUuid=added[0].uuid;
+      return {createdSpaceUuid:confirmedUuid,targetDisplayUuid:display.uuid};
+    });
     snapshot=complete(await discover());
     const added=snapshot.spaces.filter(s=>!before.has(s.uuid));
-    if(added.length!==1 || added[0].display!==display.index)throw new Error('created Space is ambiguous; replan required');
+    if(added.length!==1 || added[0].uuid!==confirmedUuid || added[0].display!==displayFor(snapshot,workspace.targetDisplay).index)throw new Error('created Space is ambiguous; replan required');
     uuid=added[0].uuid;createdSpaces[workspace.workspaceId]=uuid;
     await registerCreated(createdSpaces);
     await mutate(['-m','space',String(added[0].index),'--label',workspace.label],{type:'label',workspaceId:workspace.workspaceId,spaceUuid:uuid,reversible:false},s=>s.spaces.find(x=>x.uuid===uuid)?.label===workspace.label);
@@ -167,7 +197,10 @@ export async function executePinnedWorkspace(plan,workspaceId,{discover: discove
       const operation=action.type==='move_space'?'--display':'--label';
       const currentDisplay=displayFor(current,workspace.targetDisplay,uuid);
       const value=operation==='--display'?String(currentDisplay.index):workspace.label;
-      await mutate(['-m','space',String(space.index),operation,value],{type:action.type,spaceUuid:uuid,workspaceId:workspace.workspaceId,reversible:false},s=>{const live=s.spaces.find(x=>x.uuid===uuid);return operation==='--display'?live?.display===currentDisplay.index:live?.label===value;});
+      await mutate(['-m','space',String(space.index),operation,value],{type:action.type,spaceUuid:uuid,workspaceId:workspace.workspaceId,reversible:false},s=>{
+        const live=spaceFor(s,uuid,[workspace.label,space.label]);
+        return operation==='--display'?live.display===displayFor(s,workspace.targetDisplay,uuid).index:live.label===value;
+      });
     }
   }
   const selected=plan.selectedWindows.filter(w=>w.workspaceId===workspace.workspaceId);
@@ -187,7 +220,13 @@ export async function executePinnedWorkspace(plan,workspaceId,{discover: discove
         const display=displayFor(snapshot,workspace.targetDisplay,uuid);
         const intent={type:action.type,windowId:expected.id,identity:expected,spaceUuid:uuid,targetDisplayUuid:display.uuid,recoveryCandidate:current,recoverySpaceUuid:snapshot.spaces.find(s=>s.index===current.space)?.uuid,reversible:true};
         if(action.type==='move_window') {
-          await mutate(['-m','window',String(expected.id),'--space',String(space.index)],intent,s=>sameWindowIdentity(expected,s.windows.find(w=>w.id===expected.id)) && s.windows.find(w=>w.id===expected.id)?.space===s.spaces.find(x=>x.uuid===uuid)?.index);
+          await mutate(['-m','window',String(expected.id),'--space',String(space.index)],intent,s=>{
+            const destination=spaceFor(s,uuid,[workspace.label,space.label]);
+            const target=displayFor(s,workspace.targetDisplay,uuid);
+            const live=s.windows.find(w=>w.id===expected.id);
+            if (!sameWindowIdentity(expected,live) || destination.display!==target.index) throw new Error('window or target Space changed during move confirmation');
+            return live.space===destination.index && live.display===target.index;
+          });
         } else if(action.type==='resize_window') {
           const commands=action.grid?[['--grid',action.grid]]:Object.entries(action.geometry || {}).map(([key,value])=>key==='grid'?['--grid',value]:[key==='move_abs'?'--move':'--resize',`abs:${value.replace(/^abs:/,'')}`]);
           let beforeCommand = snapshot;
@@ -202,14 +241,33 @@ export async function executePinnedWorkspace(plan,workspaceId,{discover: discove
               }
               return { space, display, window };
             };
-            const apply = ({window}) => mutate(['-m','window',String(expected.id),op,value],{
-              ...intent, recoveryCandidate:window, recoverySpaceUuid:uuid, geometry:action.grid || action.geometry
-            },s=>{
+            const layout=op==='--grid'?{grid:value}:op==='--move'?{move_abs:value}:{resize_abs:value};
+            const verify = s => {
               const { window: live, display } = resolve(s);
-              const result=geometryMatches(live,display,op==='--grid'?{grid:value}:op==='--move'?{move_abs:value}:{resize_abs:value});
-              if(!result.matches)throw Object.assign(new Error(`window geometry postcondition failed for ${expected.app} (${expected.id}): expected ${JSON.stringify(result.expected)}, actual ${JSON.stringify(live.frame)}; check the application's minimum window size and configured layout region`),{code:'SPACEWRIGHT_GEOMETRY_PENDING'});
+              const result=geometryMatches(live,display,layout);
+              if(!result.matches)throw geometryError(expected, result);
               return true;
-            });
+            };
+            const issueGeometry = (operation, argument, window, positionCorrection = false) =>
+              mutate(['-m','window',String(expected.id),operation,argument], {
+                ...intent, recoveryCandidate:window, recoverySpaceUuid:uuid, geometry:action.grid || action.geometry,
+                ...(positionCorrection && { positionCorrection })
+              }, verify);
+            let correctedPosition = false;
+            const apply = async ({window,space}) => {
+              try { await issueGeometry(op,value,window); }
+              catch (error) {
+                if (op!=='--grid' || !error.positionOnly || !space.visible || !retryResize || correctedPosition) throw error;
+                const current=resolve(await discover());
+                const result=geometryMatches(current.window,current.display,layout);
+                if (!current.space.visible || current.window.display !== current.display.index || !current.window.movable || !result.comparable) throw error;
+                if (result.matches) return;
+                if (!geometryError(expected,result).positionOnly) throw geometryError(expected,result);
+                await retryResize();
+                correctedPosition=true;
+                await issueGeometry('--move',`abs:${Math.round(result.expected.x)}:${Math.round(result.expected.y)}`,current.window,true);
+              }
+            };
             let start = beforeCommand || await discover();
             let before = resolve(start);
             if (action.focusBeforeResize && !before.space.visible && !preparedFocus) {
@@ -246,12 +304,14 @@ export async function executePinnedWorkspace(plan,workspaceId,{discover: discove
   }
   return createdSpaces;
 }
-export async function executePinnedCleanup(plan,{discover,mutate}) {
+export async function executePinnedCleanup(plan,{discover,mutate,prepareCleanup=async()=>{}}) {
   for(const action of plan.actions.filter(a=>a.type==='remove_empty_space')) {
+    await prepareCleanup();
     const snapshot=complete(await discover({}));
     const space=spaceFor(snapshot,action.spaceUuid,[action.label]);
     const display=snapshot.displays.find(d=>d.uuid===action.displayUuid);
     if(!display || space.display!==display.index)throw new Error('cleanup display changed; replan required');
+    if(spaceProtectsCleanup(space))continue;
     if(snapshot.windows.some(w=>w.space===space.index && windowOccupiesSpace(w,plan.nonoccupyingGhostApps)))throw new Error('planned cleanup Space is occupied; retained');
     if(snapshot.spaces.filter(s=>s.display===space.display).length<=1)throw new Error('cleanup would remove the last surviving Space');
     await mutate(['-m','space',String(space.index),'--destroy'],{...action,reversible:false}, after => {
@@ -299,7 +359,13 @@ export async function executePinnedOrder(plan,{discover,mutate,createdSpaces={}}
         const anchor=spaceFor(snapshot,previous,[...plan.workspaces.map(w=>w.label)]);
         if(space.index<anchor.index) {
           // Resolve both identities immediately before issue; never reuse an old index.
-          await mutate(['-m','space',String(space.index),'--move',String(anchor.index)],{type:'order_spaces',spaceUuid:uuid,anchorUuid:previous,targetDisplayUuid:displayUuid,reversible:false},s=>s.spaces.find(x=>x.uuid===uuid)?.index>s.spaces.find(x=>x.uuid===previous)?.index);
+          await mutate(['-m','space',String(space.index),'--move',String(anchor.index)],{type:'order_spaces',spaceUuid:uuid,anchorUuid:previous,targetDisplayUuid:displayUuid,reversible:false},s=>{
+            const target=spaceFor(s,uuid,[workspace.label]);
+            const afterAnchor=spaceFor(s,previous,[anchor.label]);
+            const current=s.displays.find(d=>d.uuid===displayUuid);
+            if (!current || target.display!==current.index || afterAnchor.display!==current.index) throw new Error('order target display changed during confirmation');
+            return target.index>afterAnchor.index;
+          });
         }
       }
       previous=uuid;

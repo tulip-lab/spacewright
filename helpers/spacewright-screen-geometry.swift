@@ -32,6 +32,12 @@ func finiteWindowFrame(_ bounds: [String: Any]) -> [String: NSNumber]? {
     return ["x": x, "y": y, "w": w, "h": h]
 }
 
+// The compositor surface is a best-effort signal. Match a system process by
+// bundle identifier and PID, independently of its localized name.
+func missionControlSurface(owner: Int32, layer: Int, dock: Set<Int32>, windowManager: Set<Int32>) -> Bool {
+    (layer == 18 && dock.contains(owner)) || (layer == 19 && windowManager.contains(owner))
+}
+
 #if SPACEWRIGHT_GEOMETRY_SELF_TEST
 let validDisplay = finiteDisplayFrame(x: 0, y: 0, w: 1620, h: 2025)
 let invalidDisplay = finiteDisplayFrame(x: .infinity, y: 0, w: 1620, h: 2025)
@@ -52,7 +58,11 @@ guard validDisplay != nil, invalidDisplay == nil,
       usableDisplayFrame(bounds: secondary, screen: secondary, visible: secondary, menuInset: 31) == expected,
       usableDisplayFrame(bounds: secondary, screen: secondary, visible: belowMenu, menuInset: 31) == expected,
       usableDisplayFrame(bounds: secondary, screen: secondary, visible: dockOnly, menuInset: 31)?["h"] == 904,
-      usableDisplayFrame(bounds: secondary, screen: secondary, visible: secondary, menuInset: 0)?["y"] == 0 else {
+      usableDisplayFrame(bounds: secondary, screen: secondary, visible: secondary, menuInset: 0)?["y"] == 0,
+      missionControlSurface(owner: 10, layer: 18, dock: [10], windowManager: [20]),
+      missionControlSurface(owner: 20, layer: 19, dock: [10], windowManager: [20]),
+      !missionControlSurface(owner: 30, layer: 19, dock: [10], windowManager: [20]),
+      !missionControlSurface(owner: 10, layer: 27, dock: [10], windowManager: [20]) else {
     FileHandle.standardError.write(Data("screen geometry self-test failed\n".utf8))
     exit(1)
 }
@@ -92,6 +102,59 @@ func menuBarInsets() -> ((UInt32, CFUUID) -> CGFloat)? {
     #endif
 }
 
+func desktopStatus() -> [String: Any] {
+    func result(_ status: String, _ uuids: [String] = [], _ layout: [String] = []) -> [String: Any] {
+        ["status": status, "displayUuids": uuids.sorted(), "displayLayout": layout.sorted()]
+    }
+    guard let session = CGSessionCopyCurrentDictionary() as? [String: Any],
+          session[kCGSessionOnConsoleKey as String] as? Bool == true,
+          session[kCGSessionLoginDoneKey as String] as? Bool == true else {
+        return result("session_unavailable")
+    }
+    if session["CGSSessionScreenIsLocked"] as? Bool == true {
+        return result("session_locked")
+    }
+    var active = [CGDirectDisplayID](repeating: 0, count: 32)
+    var count: UInt32 = 0
+    guard CGGetActiveDisplayList(UInt32(active.count), &active, &count) == .success,
+          count > 0, count < active.count else { return result("display_unavailable") }
+    let ids = Array(active.prefix(Int(count)))
+    let uuids = ids.compactMap { id in
+        CGDisplayCreateUUIDFromDisplayID(id).map { CFUUIDCreateString(nil, $0.takeRetainedValue()) as String }
+    }
+    let screenIds = NSScreen.screens.compactMap {
+        ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+    }
+    guard uuids.count == ids.count, Set(ids) == Set(screenIds),
+          ids.allSatisfy({ CGDisplayIsAsleep($0) == 0 }) else {
+        return result("display_settling", uuids)
+    }
+    guard let rows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]],
+          !rows.isEmpty else { return result("desktop_state_unknown", uuids) }
+    let dock = Set(NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").map(\.processIdentifier))
+    let manager = Set(NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.WindowManager").map(\.processIdentifier))
+    if rows.contains(where: { row in
+        guard let owner = row[kCGWindowOwnerPID as String] as? NSNumber,
+              let layer = row[kCGWindowLayer as String] as? NSNumber else { return false }
+        return missionControlSurface(owner: owner.int32Value, layer: layer.intValue, dock: dock, windowManager: manager)
+    }) { return result("mission_control_active", uuids) }
+    let version = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
+    guard version <= 27, version >= 12, version >= 27 ? !manager.isEmpty : !dock.isEmpty else {
+        return result("desktop_state_unknown", uuids)
+    }
+    let layout = zip(ids, uuids).map { id, uuid in
+        let frame = CGDisplayBounds(id)
+        return "\(uuid):\(frame.origin.x):\(frame.origin.y):\(frame.width):\(frame.height):\(CGDisplayRotation(id))"
+    }
+    return result("ready", uuids, layout)
+}
+
+if CommandLine.arguments.contains("--desktop-state") {
+    let data = try JSONSerialization.data(withJSONObject: desktopStatus())
+    FileHandle.standardOutput.write(data)
+    exit(0)
+}
+
 let menuBarInset = menuBarInsets()
 let screens: [[String: Any]] = NSScreen.screens.compactMap { screen -> [String: Any]? in
     guard let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
@@ -118,7 +181,7 @@ do {
               let frame = finiteWindowFrame(bounds) else { return nil }
         return ["id": id, "pid": pid, "frame": frame]
     }
-    FileHandle.standardOutput.write(try JSONSerialization.data(withJSONObject: ["displays": screens, "windows": windows]))
+    FileHandle.standardOutput.write(try JSONSerialization.data(withJSONObject: ["displays": screens, "windows": windows, "desktop": desktopStatus()]))
 } catch {
     FileHandle.standardError.write(Data("screen geometry unavailable: \(error)\n".utf8))
     exit(1)

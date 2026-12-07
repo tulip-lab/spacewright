@@ -3,6 +3,7 @@ import { promisify } from 'node:util';
 import { currentDisplayBindings, resolveModeTransition, resolveV3 } from './config-v3.mjs';
 import { readSpaceLabelHints, readVerifiedLayout } from './space-label-history.mjs';
 import { buildDesiredState, buildExecutionPlan, compareState, rebindSnapshotDisplays } from './state-engine.mjs';
+import { desktopStateError } from './discovery.mjs';
 
 import { compileV2 } from './config-v2.mjs';
 
@@ -52,7 +53,8 @@ export async function planDesktop({ config, runtime, target, snapshot, machine, 
       // This read only determines whether an absent optional app can be reopened.
     }
   }
-  const planning = { attemptedOptionalWindows, runningApps, displayPrepared, allowOptionalAxRecovery };
+  const planning = { attemptedOptionalWindows, runningApps, displayPrepared, allowOptionalAxRecovery,
+    ...(snapshot.desktop && { desktopIssue: desktopStateError(snapshot.desktop) }) };
   const savedReceipts = layout.sandbox?.configDigest === desired.configDigest ? layout.sandbox.receipts : [];
   const comparison = compareState(snapshot, desired, machine, {
     ...planning, spaceLabelHints, sandboxGeometryRetained: [...(sandboxGeometryRetained || []), ...savedReceipts]

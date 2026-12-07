@@ -169,6 +169,22 @@ The shortcut, direct `spacewright apply auto`, and Web Configurator's
 Web execution still requires the reviewed plan digest. If that plan exposes a
 guarded restart, the confirmation includes that recovery effect.
 
+Auto checks display, Space and window membership together. Mixed observations
+block execution. Before the first change, Auto checks for two matching ready
+desktop samples, including the active login session and display layout. It
+checks the desktop again before issuing commands. If Mission Control is
+detected, the session is locked, or the layout changes during execution, the
+run reports the reason. Mission Control detection uses the Dock or
+WindowManager compositor surface supported by the current macOS family.
+Dry-run shows the sampled status while leaving the desktop untouched.
+
+Cleanup retains currently focused, visible and native fullscreen Spaces, as
+well as Spaces whose window occupancy cannot be confirmed. After a command
+acknowledges a change, SpaceWright polls complete
+observations within the existing execution budget. A grid placement that
+applies the right size but misses the position can use one absolute move on
+the verified target display, followed by another full-frame check.
+
 `spacewright apply auto --dry-run --json` reports planning time in
 `timingsMs.preflight`. An apply records completed phases in `timingsMs`,
 including preparation, service recovery, layout, verification, and optional

@@ -19,14 +19,62 @@ async function runReadOnly(executable,args,{deadline=Date.now()+5000,signal}={})
     return {code:error.killed?124:error.code || 1,stdout:error.stdout || '',stderr:error.stderr || error.message};
   }
 }
-export async function discoverGridGeometry(displays,spaces,{executable='yabai',deadline=Date.now()+5000,signal,run=runReadOnly,onWindowFrames=()=>{},gridScope=null}={}) {
+function runScreenHelper(args, options, run = runReadOnly) {
+  const binary = join(packageRoot, 'bin', 'spacewright-screen-geometry');
+  return existsSync(binary) ? run(binary, args, options)
+    : run('/usr/bin/swift', [join(packageRoot, 'helpers', 'spacewright-screen-geometry.swift'), ...args], options);
+}
+
+export async function readDesktopStatus({ deadline = Date.now() + 5000, signal } = {}) {
+  const result = await runScreenHelper(['--desktop-state'], { deadline, signal });
+  if (result.code) return { status: 'desktop_state_unknown' };
+  try { return JSON.parse(result.stdout); }
+  catch { return { status: 'desktop_state_unknown' }; }
+}
+
+export function desktopStateError(desktop, expectedLayout) {
+  let status = desktop?.status || 'desktop_state_unknown';
+  if (status === 'ready' && (!Array.isArray(desktop.displayLayout) || !desktop.displayLayout.length)) {
+    status = 'desktop_state_unknown';
+  }
+  if (status === 'ready' && expectedLayout && JSON.stringify(desktop.displayLayout) !== JSON.stringify(expectedLayout)) {
+    status = 'display_changed';
+  }
+  if (status === 'ready') return null;
+  const messages = {
+    mission_control_active: 'Mission Control is active; exit the window overview and try again',
+    session_locked: 'the desktop session is locked; unlock it and try again',
+    session_unavailable: 'the desktop session is unavailable; return to the active login session',
+    display_settling: 'the display configuration is settling; wait for the displays to stabilize',
+    display_unavailable: 'the display configuration is unavailable',
+    display_changed: 'the display configuration changed; replan required'
+  };
+  return Object.assign(new Error(messages[status] || 'desktop readiness could not be confirmed'), {
+    code: `SPACEWRIGHT_${status.toUpperCase()}`
+  });
+}
+
+export async function waitForDesktopReady(read, { delay, samples = 5, expectedLayout } = {}) {
+  let last, previous;
+  for (let sample = 0; sample < samples; sample++) {
+    const status = await read();
+    last = desktopStateError(status, expectedLayout);
+    if (last?.code === 'SPACEWRIGHT_DISPLAY_CHANGED') throw last;
+    if (!last && previous && JSON.stringify(status.displayLayout) === JSON.stringify(previous)) return status;
+    previous = last ? null : status.displayLayout;
+    if (sample + 1 < samples) await delay(150);
+  }
+  throw last || desktopStateError({ status: 'display_settling' });
+}
+
+export async function discoverGridGeometry(displays,spaces,{executable='yabai',deadline=Date.now()+5000,signal,run=runReadOnly,onWindowFrames=()=>{},onDesktop=()=>{},gridScope=null}={}) {
   // Fixture/query providers may already supply geometry or omit native display
   // IDs. Native yabai always supplies IDs; its usable frame must be discovered.
   if(!displays.some(d=>d.id && !d.gridGeometry))return displays;
-  const binary=join(packageRoot,'bin','spacewright-screen-geometry');
-  const result=await run(existsSync(binary)?binary:'/usr/bin/swift',existsSync(binary)?[]:[join(packageRoot,'helpers','spacewright-screen-geometry.swift')],{deadline:Math.min(deadline,Date.now()+5000),signal});
+  const result=await runScreenHelper([],{deadline:Math.min(deadline,Date.now()+5000),signal},run);
   if(result.code)throw new Error(`usable display geometry unavailable: ${result.stderr}`);
   const native=JSON.parse(result.stdout);
+  onDesktop(native.desktop);
   const screens=native.displays;
   if(!Array.isArray(screens))throw new Error('native display geometry is invalid');
   if(!Array.isArray(native.windows))throw new Error('native window geometry is invalid');
@@ -137,6 +185,43 @@ function discoveryQueries(executable, deadline, signal) {
   return { query, queryCollection };
 }
 
+function identities(displays, spaces) {
+  return JSON.stringify([
+    displays.map(d => [d.index, d.uuid, d.frame?.x, d.frame?.y, d.frame?.w, d.frame?.h, d.spaces?.slice().sort()]).sort(),
+    spaces.map(s => [s.index, s.uuid, s.display, s.label || '', s.type || s.layout]).sort()
+  ]);
+}
+
+export function desktopRelations(displays, spaces, windows = []) {
+  const displayByIndex = new Map(displays.map(d => [d.index, d]));
+  const spaceByIndex = new Map(spaces.map(s => [s.index, s]));
+  const failures = [];
+  if (displayByIndex.size !== displays.length || new Set(displays.map(d => d.uuid)).size !== displays.length
+    || spaceByIndex.size !== spaces.length || new Set(spaces.map(s => s.uuid)).size !== spaces.length) failures.push('duplicate_desktop_identity');
+  if (spaces.some(s => !displayByIndex.has(s.display))) failures.push('space_display_mismatch');
+  if (displays.some(d => Array.isArray(d.spaces) && (new Set(d.spaces).size !== d.spaces.length
+    || d.spaces.some(index => spaceByIndex.get(index)?.display !== d.index)
+    || spaces.some(s => s.display === d.index && !d.spaces.includes(s.index))))) failures.push('display_space_mismatch');
+  const ordinary = windows.filter(w => !w['is-sticky'] && (w.space || w['can-move'] || w.title || w.role));
+  if (ordinary.some(w => !spaceByIndex.has(w.space) || w.display != null
+    && (!displayByIndex.has(w.display) || w.display !== spaceByIndex.get(w.space).display))) failures.push('window_space_display_mismatch');
+  if (new Set(windows.map(w => w.id)).size !== windows.length) failures.push('duplicate_window_identity');
+  return failures;
+}
+
+function protectUnconfirmedOccupancy(spaces, windows, nativeDesktop) {
+  const windowsById = new Map(windows.map(window => [window.id, window]));
+  return spaces.map(space => {
+    const roster = Array.isArray(space.windows) ? space.windows : null;
+    const uncertain = nativeDesktop && (typeof space['is-visible'] !== 'boolean' || !roster)
+      || roster?.some(id => {
+        const window = windowsById.get(id);
+        return !window || !window['is-sticky'] && window.space !== space.index;
+      });
+    return uncertain ? { ...space, occupancyUnknown: true } : space;
+  });
+}
+
 export async function discoverDisplays({ deadline = Date.now() + 10000, signal, executable = 'yabai' } = {}) {
   const { queryCollection } = discoveryQueries(executable, deadline, signal);
   try {
@@ -153,7 +238,10 @@ export async function discoverFocusState(machine, { deadline, signal, executable
   const capturedAt = new Date().toISOString();
   try {
     const [displays, spaces] = await Promise.all([queryCollection('displays', 'display', 16), queryCollection('spaces', 'space', 64)]);
-    return normalizeSnapshot({ capturedAt, displays, spaces, windows: [], completeness: 'complete' }, machine);
+    const missingQueries = desktopRelations(displays, spaces);
+    return normalizeSnapshot({ capturedAt, displays, spaces, windows: [], missingQueries,
+      completeness: missingQueries.length ? 'partial' : 'complete',
+      ...(missingQueries.length && { message: `unstable desktop discovery: ${missingQueries.join(', ')}` }) }, machine);
   } catch (error) {
     if (signal?.aborted) throw signal.reason || error;
     return { completeness: 'unavailable', message: error.message };
@@ -177,8 +265,10 @@ export async function discoverState(machine = {}, { deadline = Date.now() + 1500
   const missingQueries = results.slice(0, 2).flatMap((r, i) => r.status === 'rejected' ? [i ? 'spaces' : 'displays'] : []);
   const failures = results.slice(0, 2).flatMap((result, index) => result.status === 'rejected'
     ? [`${index ? 'spaces' : 'displays'}: ${result.reason.message}`] : []);
-  let nativeFrames=null;
-  try { displays=await discoverGridGeometry(displays,spaces,{executable,deadline,signal,gridScope,onWindowFrames:value=>{nativeFrames=value;}}); }
+  const nativeDesktop = displays.some(d => d.id && !d.gridGeometry);
+  const initialIdentities = nativeDesktop ? identities(displays, spaces) : null;
+  let nativeFrames=null, desktop;
+  try { displays=await discoverGridGeometry(displays,spaces,{executable,deadline,signal,gridScope,onWindowFrames:value=>{nativeFrames=value;},onDesktop:value=>{desktop=value;}}); }
   catch(error) { missingQueries.push(`grid_geometry:${error.message}`); }
   if (results[2].status === 'rejected') {
     windows = [];
@@ -196,9 +286,24 @@ export async function discoverState(machine = {}, { deadline = Date.now() + 1500
           failures.push(`${query}: ${result.reason.message}`);
         }
       });
+      // Sticky windows may legitimately be returned for more than one Space.
+      const ordinary = windows.filter(w => !w['is-sticky']);
+      if (new Set(ordinary.map(w => w.id)).size !== ordinary.length) missingQueries.push('window_membership_changed');
       windows = [...new Map(windows.map((w) => [w.id, w])).values()];
     }
   }
+  if (nativeDesktop && !missingQueries.length) {
+    try {
+      const [confirmedDisplays, confirmedSpaces] = await Promise.all([
+        queryCollection('displays','display',16), queryCollection('spaces','space',64)
+      ]);
+      if (identities(confirmedDisplays, confirmedSpaces) !== initialIdentities
+        || desktop?.status === 'ready' && displays.some(d => !desktop.displayUuids?.includes(d.uuid.toUpperCase()))) {
+        missingQueries.push('desktop_changed_during_discovery');
+      }
+    } catch { missingQueries.push('desktop_changed_during_discovery'); }
+  }
+  missingQueries.push(...desktopRelations(displays, spaces, windows));
   if (signal?.aborted) throw signal.reason || new Error('cancelled');
   const geometry=applyNativeWindowFrames(windows,nativeFrames);
   windows=geometry.windows;missingQueries.push(...geometry.missing);
@@ -206,6 +311,7 @@ export async function discoverState(machine = {}, { deadline = Date.now() + 1500
   const processes = await processIdentities(pids);
   windows = windows.map((w) => ({ ...w, processFingerprint: processes.get(Number(w.pid)) || null }));
   const completeness = missingQueries.length ? (displays.length || spaces.length || windows.length ? 'partial' : 'unavailable') : 'complete';
-  return normalizeSnapshot({ capturedAt, displays, spaces, windows, completeness, missingQueries,
+  return normalizeSnapshot({ capturedAt, displays, spaces: protectUnconfirmedOccupancy(spaces, windows, nativeDesktop), windows, completeness, missingQueries,
+    ...(nativeDesktop && { desktop: desktop || { status: 'desktop_state_unknown' } }),
     ...(completeness !== 'complete' ? { message: `live yabai discovery ${completeness}; missing ${missingQueries.join(', ')}${failures.length ? ` (${failures.join('; ')})` : ''}` } : {}) }, machine);
 }

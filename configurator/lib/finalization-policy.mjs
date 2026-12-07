@@ -50,7 +50,7 @@ export function cleanupCandidates(snapshot, desired,activeIds=new Set(desired.wo
     const spaces=snapshot.spaces.filter(s=>s.label===claim.label);
     if (claim.conflict || spaces.length>1) { drifts.push({code:'opposite_label_conflict',severity:'blocker',workspaceId:claim.workspaceId,label:claim.label}); continue; }
     for (const space of spaces) {
-      if (space.ignoredDisplay) continue;
+      if (space.ignoredDisplay || spaceProtectsCleanup(space)) continue;
       if(!space.uuid){drifts.push({code:'cleanup_space_identity_missing',severity:'blocker',workspaceId:claim.workspaceId,label:claim.label});continue;}
       const occupied=snapshot.windows.some(w=>w.space===space.index && windowOccupiesSpace(w,desired.nonoccupyingGhostApps));
       const survivor=snapshot.spaces.some(s=>s.display===space.display && s.uuid!==space.uuid && !claims.some(c=>c.label===s.label));
@@ -59,6 +59,10 @@ export function cleanupCandidates(snapshot, desired,activeIds=new Set(desired.wo
     }
   }
   return drifts;
+}
+
+export function spaceProtectsCleanup(space) {
+  return space.focused || space.visibleForCleanup || space.nativeFullscreen || space.occupancyUnknown;
 }
 export function sandboxWorkspace(snapshot, desired, runtime, selectedIds, { sandboxWindowIds: eligibleIds, displayKinds } = {}) {
   const claimed=(window)=>Object.values(runtime.workspaces || {}).some(w=>w.label===snapshot.spaces.find(s=>s.index===window.space && !s.ignoredDisplay)?.label && (w.windows || []).some(r=>runtime.apps?.[r.app_key]?.names?.includes(window.app)));

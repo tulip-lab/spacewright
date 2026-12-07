@@ -4,7 +4,7 @@ import { executionStepsFor } from './plan-backend.mjs';
 import { DEFAULT_BUDGETS } from './execution-coordinator.mjs';
 import { fitGroups, fittedFrame, frameFits, frameOverlap, overlapAllowed, roleGrid } from './layout-policy.mjs';
 import { compileLayout,remapTallLayout,configuredWindows as windowsForVariant } from './config-v2.mjs';
-import { cleanupCandidates, hasVerifiedSandboxFrame, sandboxWorkspace, variantLabels,windowOccupiesSpace } from './finalization-policy.mjs';
+import { cleanupCandidates, hasVerifiedSandboxFrame, sandboxWorkspace, spaceProtectsCleanup, variantLabels,windowOccupiesSpace } from './finalization-policy.mjs';
 import { sameWindowIdentity } from './recovery.mjs';
 import { nativeOutlookLayout, optionalAxRecoveryWindows, preparationsFor, unavailableSupportWindows } from './adapter-preparation.mjs';
 import { geometryForSpace, gridFrame } from './grid-geometry.mjs';
@@ -84,6 +84,9 @@ export function normalizeSnapshot(raw = {}, machine = {}) {
     layout: String(space.type || space.layout || ''),
     focused: truthy(space['has-focus']),
     visible: space['is-visible'] !== false,
+    ...(space['is-visible'] === true && { visibleForCleanup: true }),
+    ...(space['is-native-fullscreen'] === true && { nativeFullscreen: true }),
+    ...(space.occupancyUnknown === true && { occupancyUnknown: true }),
     windows: windowsBySpace.get(number(space.index)) || []
   })).sort((a, b) => a.index - b.index);
   const completeness = raw.completeness || (raw.unavailable ? 'unavailable' : 'complete');
@@ -93,6 +96,7 @@ export function normalizeSnapshot(raw = {}, machine = {}) {
     ...snapshotCore,
     snapshotId: digest(snapshotCore).slice(0, 20),
     capturedAt: raw.capturedAt || new Date().toISOString(),
+    ...(raw.desktop && { desktop: raw.desktop }),
     ...(raw.message ? { message: String(raw.message) } : {})
   };
 }
@@ -292,7 +296,7 @@ function emptyCleanupSpaces(snapshot, desired, bindings) {
       || lane.find((space) => ordinaryCount(space) > 0)
       || lane[0];
     for (const space of lane) {
-      if (!space.uuid || space.uuid === survivor?.uuid || ordinaryCount(space) > 0) continue;
+      if (!space.uuid || space.uuid === survivor?.uuid || ordinaryCount(space) > 0 || spaceProtectsCleanup(space)) continue;
       const managed = /^sandbox_(solo|wide|tall)$/.test(space.label);
       if (desired.cleanupEmptySpaces === 'managed' && !managed) continue;
       if (space.label && !managed) continue;
@@ -335,6 +339,7 @@ export function compareState(snapshot, desired, machine = {}, options = {}) {
     if(claims.length>1)drifts.push({code:'space_label_claim_duplicate',severity:'blocker',label,workspaceIds:claims.map(w=>w.workspaceId)});
   }
   if (snapshot.completeness && snapshot.completeness !== 'complete') drifts.push({ code: 'discovery_incomplete', severity: 'blocker', missingQueries: snapshot.missingQueries });
+  if (options.desktopIssue) drifts.push({ code: options.desktopIssue.code, severity: 'blocker', message: options.desktopIssue.message });
   if (snapshot.unavailable) drifts.push({ code: 'snapshot_unavailable', severity: 'blocker', message: snapshot.message || 'live state is unavailable' });
   for(const preparation of preparationsFor(snapshot,desired).filter(p=>p.type==='observe_space' && !p.bestEffort)) {
     drifts.push({code:'window_ax_reference_missing',severity:'change',spaceUuid:preparation.spaceUuid,windowIds:preparation.windows.map(w=>w.id)});
