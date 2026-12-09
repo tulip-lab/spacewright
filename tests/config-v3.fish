@@ -92,4 +92,19 @@ end
 not string match -q '*workspace tall display not connected*' -- $doctor_output
 or exit 15
 
+set -l adaptive_source (jq '.workspaces.coding.configurations.wide.layout = {
+    type: "adaptive",
+    candidates: [{id: "full", direction: "columns",
+        lanes: [{weight: 1, slots: [{weight: 1, roles: ["editor"]}]}]}]
+}' "$config_root/config.v3.json" | string collect)
+test -n "$adaptive_source"
+or exit 16
+printf '%s\n' "$adaptive_source" > "$config_root/config.v3.json"
+"$package_root/bin/spacewright" config-compile >/dev/null
+or exit 17
+workspace_config_check
+or exit 18
+workspace_config_plan spacewright_coding_wide | jq -e '.adaptive_layout == true and .layout == []' >/dev/null
+or exit 19
+
 echo "OK      v3 hardware setup, compiled runtime freshness, and Fish planning"
