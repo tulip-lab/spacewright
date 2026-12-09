@@ -164,7 +164,7 @@ function printPlan(plan, comparison) {
   }
   for (const layout of plan.adaptiveLayouts || []) {
     console.log(`LAYOUT  ${layout.workspaceId} ${layout.candidate || 'unavailable'} on ${layout.area.w}×${layout.area.h}`);
-    for (const item of layout.rejected) console.log(item.needed ? `        ${item.id} requires ${item.needed.w}×${item.needed.h}` : `        ${item.id} conflicts with retained ${item.conflicts.join(', ')}`);
+    for (const item of layout.rejected) console.log(item.needed ? `        ${item.id} needs ${item.needed.w}×${item.needed.h}` : `        ${item.id} blocked by ${item.message}`);
   }
   if (!plan.actions.length) console.log('OK      no changes required');
   for (const [index, action] of plan.actions.entries()) {
@@ -290,10 +290,13 @@ async function assertExecutionContext(initial,effects = []) {
   const comparison = compareState(snapshot, initial.desired, initial.machine, {spaceLabelHints, displayPrepared: initial.displayPrepared,
     adaptiveMinimums: initial.activeMinimums, adaptiveRetentions: initial.adaptiveRetentions});
   const currentPlan = buildExecutionPlan(snapshot, initial.desired, comparison);
+  const occupancyBlockers = currentPlan.blockers.filter(item => item.conflicts?.length
+    && ['adaptive_window_retained', 'adaptive_space_move_blocked'].includes(item.code));
+  if (occupancyBlockers.length) throw new Error(`${occupancyBlockers.map(describeBlocker).join('; ')}; replan required`);
   if (!sameSelection(currentPlan, initial.plan)) {
     throw Object.assign(new Error('planned windows or ownership changed; replan required'), { code: WINDOWS_CHANGED });
   }
-  if(!currentPlan.executable)throw new Error(`execution preconditions changed: ${currentPlan.blockers.map(d=>d.code).join(', ')}; replan required`);
+  if(!currentPlan.executable)throw new Error(`execution preconditions changed: ${currentPlan.blockers.map(describeBlocker).join('; ')}; replan required`);
 }
 
 function sameSelection(a, b) {
@@ -385,7 +388,7 @@ async function replanAfterDisplay(initial, target) {
     previous = signature;
     const next = await livePlan(target, { ...initial, displayPrepared: true }, snapshot);
     assertDisplayPhaseContinuity(initial, next);
-    if (!next.plan.executable) throw new Error(`layout after display preparation is blocked: ${next.plan.blockers.map(b => b.code).join(', ')}`);
+    if (!next.plan.executable) throw new Error(`layout after display preparation is blocked: ${next.plan.blockers.map(describeBlocker).join('; ')}`);
     if (stableSamples >= Math.max(2, initial.config.settings?.topologyStableSamples || 3)) {
       if (initial.resolution) {
         const hardware = await detectMacHardware({ deadline, signal: cancellation.signal });
@@ -719,6 +722,10 @@ async function applyPlan(target) {
       await assertSavedConfiguration(initial);
       const next=await livePlan(target,initial,observed);
       if(!next.plan.executable)throw new Error(next.plan.blockers.map(describeBlocker).join('; '));
+      if (reviewedPlan && initial.plan.adaptiveLayouts?.some(layout => {
+        const current = next.plan.adaptiveLayouts?.find(item => item.workspaceId === layout.workspaceId);
+        return !current || current.candidate !== layout.candidate || JSON.stringify(current.regions) !== JSON.stringify(layout.regions);
+      })) throw new Error('adaptive layout changed during preparation; preview the current layout again');
       for (const preparation of preparations.filter(item => item.verifyOriginalSelection)) {
         const match = next.plan.selectedWindows.find(window => window.workspaceId === preparation.workspaceId && window.role === preparation.role);
         if (!sameWindowIdentity(preparation.window, match)) throw new Error('Thunderbird primary window changed during title observation; invoke Auto again');

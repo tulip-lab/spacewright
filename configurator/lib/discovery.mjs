@@ -300,7 +300,7 @@ export async function discoverState(machine = {}, { deadline = Date.now() + 1500
     query('--windows')
   ]);
   let displays = results[0].status === 'fulfilled' ? results[0].value : [];
-  const spaces = results[1].status === 'fulfilled' ? results[1].value : [];
+  let spaces = results[1].status === 'fulfilled' ? results[1].value : [];
   let windows = results[2].status === 'fulfilled' ? results[2].value : [];
   const missingQueries = results.slice(0, 2).flatMap((r, i) => r.status === 'rejected' ? [i ? 'spaces' : 'displays'] : []);
   const failures = results.slice(0, 2).flatMap((result, index) => result.status === 'rejected'
@@ -340,6 +340,12 @@ export async function discoverState(machine = {}, { deadline = Date.now() + 1500
       if (identities(confirmedDisplays, confirmedSpaces) !== initialIdentities
         || desktop?.status === 'ready' && displays.some(d => !desktop.displayUuids?.includes(d.uuid.toUpperCase()))) {
         missingQueries.push('desktop_changed_during_discovery');
+      } else {
+        // The final roster can include a new occupant absent from the earlier
+        // window census. Retain uncertainty reported by either Space sample.
+        const initialSpaces = protectUnconfirmedOccupancy(spaces, windows, nativeDesktop);
+        const uncertain = new Set(initialSpaces.filter(space => space.occupancyUnknown).map(space => space.uuid));
+        spaces = confirmedSpaces.map(space => uncertain.has(space.uuid) ? { ...space, occupancyUnknown: true } : space);
       }
     } catch { missingQueries.push('desktop_changed_during_discovery'); }
   }

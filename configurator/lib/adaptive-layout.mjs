@@ -1,3 +1,5 @@
+import { framesWithinTolerance } from './layout-occupancy.mjs';
+
 export function adaptiveRoles(layout) {
   return [...new Set((layout.candidates || []).flatMap(candidate =>
     candidate.lanes.flatMap(lane => lane.slots.flatMap(slot => slot.roles))))];
@@ -73,6 +75,24 @@ export function adaptiveResizeAnchor(current, planned, display) {
   return x !== current.x || y !== current.y ? { move_abs: `${Math.round(x)}:${Math.round(y)}` } : null;
 }
 
+export function adaptivePlacementFrames(current, planned, display) {
+  if (framesWithinTolerance(current, planned)) return [];
+  if (!current) return [planned];
+  const anchor = adaptiveResizeAnchor(current, planned, display);
+  const frames = [];
+  let position = { x: current.x, y: current.y };
+  if (anchor) {
+    const [x, y] = anchor.move_abs.split(':').map(Number);
+    position = { x, y };
+    frames.push({ ...current, ...position });
+  }
+  if (Math.abs(current.w - planned.w) > 2 || Math.abs(current.h - planned.h) > 2) {
+    frames.push({ ...planned, ...position });
+  }
+  frames.push(planned);
+  return frames;
+}
+
 export function observedResizeMinimum(before, actual, requested) {
   // A changed dimension must confirm that the resize took effect. An
   // unchanged frame could mean that the command was ignored entirely.
@@ -92,7 +112,7 @@ export function clippedResizeAxes(actual, requested, bounds) {
     && Math.abs(actual[origin] + actual[length] - bounds[origin] - bounds[length]) <= 2).map(([axis]) => axis);
 }
 
-export function solveAdaptiveLayout(layout, display, selected, required, observed = {}, currentFrames = {}, holdRoles = []) {
+export function solveAdaptiveLayout(layout, display, selected, required, { observed = {}, holdRoles = [], checkOccupancy } = {}) {
   const area = adaptiveArea(display);
   const minima = (role, axis) => {
     const key = axis === 'w' ? 'minWidth' : 'minHeight';
@@ -133,17 +153,12 @@ export function solveAdaptiveLayout(layout, display, selected, required, observe
       offset += sizes[index] + area.gap;
     }
     const retained = Object.keys(selected).filter(role => !roles.includes(role));
-    const overlap = (a, b) => Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x) > 2
-      && Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y) > 2;
-    const conflicts = retained.filter(role => Object.hasOwn(currentFrames, role) && regions.some(region => {
-      const existing = currentFrames[role], previous = currentFrames[region.role];
-      return !existing || overlap(region.frame, existing) && (holdRoles.includes(role) || !previous || !overlap(previous, existing));
-    }));
+    const { conflicts = [], ...occupancy } = checkOccupancy?.(regions) || {};
     if (conflicts.length) {
-      rejected.push({ id: candidate.id, conflicts });
+      rejected.push({ id: candidate.id, conflicts, ...occupancy });
       continue;
     }
-    return { candidate: candidate.id, area, rejected, regions, retained };
+    return { candidate: candidate.id, area, rejected, regions, retained, ...occupancy };
   }
   return { candidate: null, area, rejected, regions: [], retained: Object.keys(selected) };
 }

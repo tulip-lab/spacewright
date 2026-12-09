@@ -211,7 +211,7 @@ function planPreview(result) {
   const comparison = result.comparison;
   const plan = result.plan;
   const adaptiveRows = (plan.adaptiveLayouts || []).map(layout => {
-    const alternatives = layout.rejected.map(item => item.needed ? `${item.id} needs ${item.needed.w}×${item.needed.h}` : `${item.id} conflicts with retained ${item.conflicts.join(', ')}`);
+    const alternatives = layout.rejected.map(item => item.needed ? `${item.id} needs ${item.needed.w}×${item.needed.h}` : `${item.id} blocked by ${item.message}`);
     const regions = layout.regions.map(({role, frame}) => `<li>${escapeHtml(role)} · ${frame.w}×${frame.h} pt at ${frame.x}, ${frame.y}</li>`).join('');
     return `<details open><summary>${escapeHtml(layout.workspaceId)} · ${escapeHtml(layout.candidate || 'No fitting layout')} · ${layout.area.w}×${layout.area.h} pt available</summary>${alternatives.length ? `<p>${escapeHtml(alternatives.join(' · '))}</p>` : ''}${layout.retained.length ? `<p>Kept in place: ${escapeHtml(layout.retained.join(', '))}</p>` : ''}<ul>${regions}</ul></details>`;
   }).join('');

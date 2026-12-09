@@ -1,4 +1,5 @@
-import { adaptiveArea, adaptiveRoles, solveAdaptiveLayout } from './adaptive-layout.mjs';
+import { adaptiveArea, adaptivePlacementFrames, adaptiveRoles, solveAdaptiveLayout } from './adaptive-layout.mjs';
+import { describeOccupancyConflicts, layoutOccupants, occupancyConflicts, spaceRelocationConflicts, verifiedWindowFrame } from './layout-occupancy.mjs';
 import { createHash } from 'node:crypto';
 import { selectorResult, selectRole,executionCensus,isObservationOverlay,isTransientTooltip,workspaceIsActive,finalWindowOwners,isUntitledSupportWindow } from './window-policy.mjs';
 import { executionStepsFor } from './plan-backend.mjs';
@@ -37,8 +38,8 @@ function normalizedWindow(window) {
     subrole: String(window.subrole || ''),
     display: number(window.display),
     space: number(window.space),
-    frame: frame(window.frame),
-    frameVerified:window.frameVerified!==false,
+    frame: frame(window.frame || {}),
+    frameVerified: window.frameVerified !== false && ['x', 'y', 'w', 'h'].every(key => Number.isFinite(window.frame?.[key])),
     ...(window.axFrameUnavailable === true && { axFrameUnavailable: true }),
     movable: truthy(window['can-move']),
     resizable: truthy(window['can-resize']),
@@ -242,6 +243,7 @@ export function buildDesiredState(config, runtime, target = {}, snapshot = null,
       ...(match.selectedWindowIds || []), ...(match.retainedWindowIds || []),
       ...(match.nativeWindowId ? [match.nativeWindowId] : [])
     ]));
+    for (const id of assignments.adaptiveOccupantIds || []) reservedIds.add(id);
     const sandbox = sandboxWorkspace(snapshot, desired, runtime, reservedIds, options);
     if (sandbox) desired.workspaces.push(sandbox);
   }
@@ -279,8 +281,10 @@ function drift(code, severity, workspace, details = {}) {
   return { code, severity, workspaceId: workspace.workspaceId, label: workspace.label, ...details };
 }
 
-function matchingWindows(snapshot, desiredWindow) {
-  return snapshot.windows.map((window) => ({ window, result: selectorResult(window, desiredWindow) }));
+function matchingWindows(snapshot, desiredWindow, excludeSticky = false) {
+  return snapshot.windows.map(window => ({
+    window, result: excludeSticky && window.sticky ? { matches: false, reasons: ['sticky'] } : selectorResult(window, desiredWindow)
+  }));
 }
 
 function emptyCleanupSpaces(snapshot, desired, bindings) {
@@ -334,6 +338,8 @@ export function compareState(snapshot, desired, machine = {}, options = {}) {
   const drifts = [];
   const matches = [];
   const adaptiveLayouts = [];
+  const adaptiveOccupantIds = new Set();
+  const earlierMoves = new Map();
   const addUnavailableDia = (workspace, role, windows, partiallyAvailable = false) => {
     drifts.push(drift('dia_window_unavailable', desired.target.kind === 'workspace' && !partiallyAvailable ? 'blocker' : 'warning', workspace, {
       role: role.role, windowIds: windows.map(window => window.id),
@@ -396,7 +402,7 @@ export function compareState(snapshot, desired, machine = {}, options = {}) {
     const nativeOutlook = fitEnabled && labeledSpaces.length === 1
       ? nativeOutlookLayout(snapshot, workspace, helper, targetSpace, expectedDisplay) : null;
     for (const desiredWindow of workspace.windows) {
-      const candidates = matchingWindows(snapshot, desiredWindow);
+      const candidates = matchingWindows(snapshot, desiredWindow, Boolean(workspace.adaptiveLayout));
       const ownership = desiredWindow.ownership || 'lastApplicable';
       const cardinality = desiredWindow.cardinality || ((workspace.runner === 'gtd_support' && desiredWindow.role === 'dia' || workspace.runner === 'office_document' && desiredWindow.role === 'primary') ? 'many' : 'one');
       const owner = ownership === 'independent' ? workspace.workspaceId : owners.get(desiredWindow.appKey);
@@ -414,7 +420,9 @@ export function compareState(snapshot, desired, machine = {}, options = {}) {
       }
       const nativeHelper = desiredWindow === helper && nativeOutlook;
       const retained = candidates.filter(({ window }) => isUntitledSupportWindow(workspace, desiredWindow, window)).map(({ window }) => window.id);
-      const selectable = retained.length ? snapshot.windows.filter(window => !retained.includes(window.id)) : snapshot.windows;
+      const selectable = retained.length || workspace.adaptiveLayout
+        ? snapshot.windows.filter(window => !retained.includes(window.id) && (!workspace.adaptiveLayout || !window.sticky))
+        : snapshot.windows;
       const { eligible, selected, ambiguous } = selectRole(nativeHelper ? [] : selectable,
         { ...desiredWindow, cardinality }, { used: usedWindowIds, targetSpace: targetSpace?.index });
       const match = {
@@ -504,12 +512,48 @@ export function compareState(snapshot, desired, machine = {}, options = {}) {
             && JSON.stringify(entry.frame) === JSON.stringify(window.frame))) heldRoles.push(desiredWindow.role);
       }
     }
-    const adaptation = workspace.adaptiveLayout && fitEnabled && expectedDisplay && assignedRoles.length
-      ? solveAdaptiveLayout(workspace.adaptiveLayout, expectedDisplay, roleSelections,
-        assignedRoles.filter(item => item.desiredWindow.required).map(item => item.desiredWindow.role), observedMinimums,
-        Object.fromEntries(assignedRoles.filter(({ selected }) => selected[0]?.space === targetSpace?.index)
-          .map(({ desiredWindow, selected }) => [desiredWindow.role, selected[0].frameVerified ? selected[0].frame : null])), heldRoles)
-      : null;
+    let adaptation = null;
+    const adaptiveDisplay = workspace.adaptiveLayout && fitEnabled && expectedDisplay;
+    const movingSpace = adaptiveDisplay && targetSpace && targetSpace.display !== adaptiveDisplay.index;
+    const occupants = adaptiveDisplay ? layoutOccupants(snapshot, targetSpace, adaptiveDisplay, desired.nonoccupyingGhostApps) : [];
+    for (const occupant of occupants) adaptiveOccupantIds.add(occupant.windowId);
+    const movesEarlier = windowId => earlierMoves.has(windowId) && earlierMoves.get(windowId) !== targetSpace?.uuid;
+    const departing = movingSpace ? [...earlierMoves.keys()].filter(movesEarlier) : [];
+    if (adaptiveDisplay && assignedRoles.length) {
+      const checkOccupancy = regions => {
+        const placed = new Set(regions.flatMap(({ role }) => roleSelections[role]));
+        // Workspace steps run in desired order, including Sandbox last.
+        // Only a specific earlier move to a different Space can release a resident.
+        const obstacles = occupants.filter(({ windowId }) => !placed.has(windowId) && !movesEarlier(windowId));
+        const origins = {};
+        const relocationConflicts = movingSpace
+          ? spaceRelocationConflicts(snapshot, targetSpace, desired.nonoccupyingGhostApps, new Set([...departing, ...placed])) : [];
+        const geometryConflicts = regions.flatMap(({ role, frame }) => {
+          const window = snapshot.windows.find(item => item.id === roleSelections[role][0]);
+          const current = verifiedWindowFrame(window);
+          if (!current) return [{ windowId: window.id, app: window.app, reason: 'geometry unverified' }];
+          const resident = targetSpace?.index === window.space && !movingSpace;
+          origins[window.id] = resident ? current : null;
+          const arrival = resident ? [] : [window.display === expectedDisplay.index && !movingSpace ? current : null];
+          const frames = adaptivePlacementFrames(arrival.includes(null) ? null : current, frame, expectedDisplay);
+          return occupancyConflicts(targetSpace, obstacles, resident ? current : null, [...arrival, ...frames]);
+        });
+        const conflicts = [...relocationConflicts, ...geometryConflicts];
+        return conflicts.length
+          ? { conflicts: [...new Map(conflicts.map(item => [JSON.stringify(item), item])).values()],
+            message: describeOccupancyConflicts(workspace.label, targetSpace?.uuid, conflicts) }
+          : { obstacles, origins };
+      };
+      adaptation = solveAdaptiveLayout(workspace.adaptiveLayout, expectedDisplay, roleSelections,
+        assignedRoles.filter(item => item.desiredWindow.required).map(item => item.desiredWindow.role),
+        { observed: observedMinimums, holdRoles: heldRoles, checkOccupancy });
+    }
+    if (movingSpace && !adaptation?.candidate) {
+      const conflicts = spaceRelocationConflicts(snapshot, targetSpace, desired.nonoccupyingGhostApps, new Set(departing));
+      if (conflicts.length) drifts.push(drift('adaptive_space_move_blocked', 'blocker', workspace, {
+        spaceUuid: targetSpace.uuid, conflicts, message: describeOccupancyConflicts(workspace.label, targetSpace.uuid, conflicts)
+      }));
+    }
     if (adaptation) adaptiveLayouts.push({ workspaceId: workspace.workspaceId, ...adaptation });
     const effectiveLayout = adaptation ? adaptation.regions.map(({ role, frame, overlapWith }) => ({
       role, resize_abs: `${frame.w}:${frame.h}`, move_abs: `${frame.x}:${frame.y}`, overlapWith
@@ -523,11 +567,13 @@ export function compareState(snapshot, desired, machine = {}, options = {}) {
       };
       if (adaptation?.retained.includes(desiredWindow.role)) {
         const reasons = adaptation.rejected.map(item => item.needed
-          ? `${item.id} needs ${item.needed.w}×${item.needed.h}` : `${item.id} conflicts with retained ${item.conflicts.join(', ')}`);
+          ? `${item.id} needs ${item.needed.w}×${item.needed.h}` : `${item.id} blocked by ${item.message}`);
+        const conflicts = adaptation.candidate ? [] : adaptation.rejected.flatMap(item => item.conflicts || []);
         drifts.push(drift('adaptive_window_retained', desiredWindow.required ? 'blocker' : 'warning', workspace, {
           role: desiredWindow.role, windowIds: selected.map(window => window.id),
+          ...(conflicts.length && { conflicts }),
           message: heldRoles.includes(desiredWindow.role)
-            ? `${workspace.label}: ${desiredWindow.role} stayed in place after an acknowledged resize left it unchanged; size refusal unconfirmed`
+            ? `${workspace.label}: ${desiredWindow.role} stayed in place after an acknowledged resize left it unchanged; size refusal unconfirmed${adaptation.candidate ? '' : ` (${reasons.join(', ')})`}`
             : `${workspace.label}: ${desiredWindow.role} has no slot in ${adaptation.candidate || 'a fitting layout'} (${[adaptation.area.w + '×' + adaptation.area.h + ' available', ...reasons].join(', ')})`
         }));
         if (!desiredWindow.required) for (const window of selected) retainWindow(window.id);
@@ -601,7 +647,10 @@ export function compareState(snapshot, desired, machine = {}, options = {}) {
             continue;
           }
         }
-        if (targetSpace && window.space !== targetSpace.index) drifts.push(drift('window_on_wrong_space', 'change', workspace, { role: desiredWindow.role, windowId: window.id, actualSpace: window.space, expectedSpaceUuid: targetSpace.uuid }));
+        if (!targetSpace || window.space !== targetSpace.index) {
+          drifts.push(drift('window_on_wrong_space', 'change', workspace, { role: desiredWindow.role, windowId: window.id, actualSpace: window.space, expectedSpaceUuid: targetSpace?.uuid ?? null }));
+          if (!window.sticky) earlierMoves.set(window.id, targetSpace?.uuid ?? null);
+        }
         if (layout && geometry.comparable && geometry.expected) plannedRegions.push({ role: desiredWindow.role, windowId: window.id, frame: geometry.expected });
         if (layout && !geometry.comparable) drifts.push(drift('window_geometry_uncomparable', 'blocker', workspace, {windowId:window.id,role:desiredWindow.role}));
         if (geometry?.comparable && (!geometry.matches || !targetSpace)) {
@@ -679,7 +728,8 @@ export function compareState(snapshot, desired, machine = {}, options = {}) {
     counts,
     drifts,
     matches,
-    ...(adaptiveLayouts.length && { adaptiveLayouts })
+    ...(adaptiveLayouts.length && { adaptiveLayouts }),
+    ...(adaptiveOccupantIds.size && { adaptiveOccupantIds: [...adaptiveOccupantIds] })
   };
 }
 
