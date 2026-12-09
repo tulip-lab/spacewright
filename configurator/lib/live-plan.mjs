@@ -18,6 +18,7 @@ export function resolvePlanContext(portableConfig, { machine, hardware, snapshot
   if (portableConfig.version !== 3) {
     return { config: portableConfig, machine, snapshot, target, runtime: compileV2(portableConfig), resolution: null, automatic };
   }
+  if (snapshot.missingQueries?.includes('displays')) throw new Error(snapshot.message || 'display discovery is unavailable');
   const resolution = displayTransition
     ? resolveModeTransition(portableConfig, { machine, hardware, snapshot, mode: target.mode })
     : resolveV3(portableConfig, { machine, hardware, snapshot });

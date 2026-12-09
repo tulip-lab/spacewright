@@ -136,7 +136,7 @@ export function applyNativeWindowFrames(windows,frames) {
   });
   return {windows:resolved,missing};
 }
-function discoveryQueries(executable, deadline, signal) {
+function discoveryQueries(executable, deadline, signal, readDesktop = readDesktopStatus) {
   const queryValue = async (...args) => {
     const result = await runReadOnly(executable, ['-m', 'query', ...args], { deadline: Math.min(deadline, Date.now() + 5000), signal });
     if (result.code) {
@@ -170,18 +170,57 @@ function discoveryQueries(executable, deadline, signal) {
   const queryIndexedCollection = async (plural, singular, limit) => {
     // Establish the endpoint independently. A failed indexed query must never
     // mean end-of-list: timeouts and malformed replies are incomplete discovery.
-    const last=await queryValue(`--${plural}`,`--${singular}`,'last');
-    if(!last || Array.isArray(last) || !Number.isInteger(last.index) || last.index<1 || last.index>limit || typeof last.uuid!=='string' || !last.uuid)throw new Error(`invalid ${plural} fallback endpoint`);
-    const values=[];
-    const uuids=new Set();
-    for(let index=1;index<=last.index;index++) {
-      const value=await queryValue(`--${plural}`,`--${singular}`,String(index));
-      if(!value || Array.isArray(value) || value.index!==index || typeof value.uuid!=='string' || !value.uuid || uuids.has(value.uuid))throw new Error(`invalid ${singular} ${index}`);
-      uuids.add(value.uuid);values.push(value);
+    let last;
+    try {
+      last = await queryValue(`--${plural}`, `--${singular}`, 'last');
+      if (!last || Array.isArray(last) || !Number.isInteger(last.index) || last.index < 1
+        || last.index > limit || typeof last.uuid !== 'string' || !last.uuid) throw new Error(`invalid ${plural} fallback endpoint`);
+    } catch (error) {
+      if (plural !== 'displays' || signal?.aborted || Date.now() >= deadline || error.code === 'SPACEWRIGHT_TIMEOUT') throw error;
+      try { return await queryDisplaysFromNativeCensus(limit); }
+      catch (nativeError) {
+        if (signal?.aborted) throw signal.reason || nativeError;
+        throw Object.assign(new Error(`${error.message.trim()}; macOS display census: ${nativeError.message}`),
+          { code: nativeError.code || error.code });
+      }
     }
+    const values = await queryIndexedEntries(plural, singular, last.index);
     const confirmed=await queryValue(`--${plural}`,`--${singular}`,'last');
     if(confirmed?.index!==last.index || confirmed?.uuid!==last.uuid || values.at(-1).uuid!==last.uuid)throw new Error(`${plural} changed during indexed discovery`);
     return values;
+  };
+  const queryIndexedEntries = async (plural, singular, count) => {
+    const values = [], uuids = new Set();
+    for (let index = 1; index <= count; index++) {
+      const value = await queryValue(`--${plural}`, `--${singular}`, String(index));
+      if (!value || Array.isArray(value) || value.index !== index || typeof value.uuid !== 'string' || !value.uuid
+        || uuids.has(value.uuid)) throw new Error(`invalid ${singular} ${index}`);
+      uuids.add(value.uuid);
+      values.push(value);
+    }
+    return values;
+  };
+  const queryDisplaysFromNativeCensus = async limit => {
+    const census = async expectedLayout => {
+      const state = await readDesktop({ deadline, signal });
+      const issue = desktopStateError(state, expectedLayout);
+      if (issue) throw issue;
+      const uuids = state.displayUuids;
+      if (!Array.isArray(uuids) || !uuids.length || uuids.length > limit || uuids.length !== state.displayLayout.length
+        || uuids.some(uuid => typeof uuid !== 'string' || !uuid)) throw new Error('invalid macOS display inventory');
+      const normalized = uuids.map(uuid => uuid.toUpperCase()).sort();
+      if (new Set(normalized).size !== normalized.length) throw new Error('duplicate macOS display UUIDs');
+      return { uuids: normalized, layout: state.displayLayout };
+    };
+    const before = await census();
+    const displays = await queryIndexedEntries('displays', 'display', before.uuids.length);
+    const ids = displays.map(display => display.uuid.toUpperCase()).sort();
+    if (JSON.stringify(ids) !== JSON.stringify(before.uuids)) throw new Error('indexed display UUIDs disagree with macOS');
+    if (displays.some(({ frame }) => !['x', 'y', 'w', 'h'].every(key => Number.isFinite(frame?.[key]))
+      || frame.w <= 0 || frame.h <= 0)) throw new Error('invalid indexed display frame');
+    const after = await census(before.layout);
+    if (JSON.stringify(after.uuids) !== JSON.stringify(before.uuids)) throw new Error('macOS display inventory changed during indexed discovery');
+    return displays;
   };
   return { query, queryCollection };
 }
@@ -223,8 +262,8 @@ function protectUnconfirmedOccupancy(spaces, windows, nativeDesktop) {
   });
 }
 
-export async function discoverDisplays({ deadline = Date.now() + 10000, signal, executable = 'yabai' } = {}) {
-  const { queryCollection } = discoveryQueries(executable, deadline, signal);
+export async function discoverDisplays({ deadline = Date.now() + 10000, signal, executable = 'yabai', readDesktop } = {}) {
+  const { queryCollection } = discoveryQueries(executable, deadline, signal, readDesktop);
   try {
     const displays = await queryCollection('displays', 'display', 16);
     return { displays, completeness: 'complete', unavailable: false };

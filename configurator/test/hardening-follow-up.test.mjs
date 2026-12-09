@@ -4,7 +4,8 @@ import { starterConfig, compileV2, validateV2, remapTallLayout } from '../lib/co
 import { starterV3,validateV3 } from '../lib/config-v3.mjs';
 import { normalizeSnapshot, buildDesiredState, compareState, buildExecutionPlan,geometryMatches } from '../lib/state-engine.mjs';
 import { geometryForSpace, gridFrame } from '../lib/grid-geometry.mjs';
-import { discoverGridGeometry,applyNativeWindowFrames,discoverState } from '../lib/discovery.mjs';
+import { discoverDisplays,discoverGridGeometry,applyNativeWindowFrames,discoverState } from '../lib/discovery.mjs';
+import { resolvePlanContext } from '../lib/live-plan.mjs';
 import { executePinnedWorkspace,executePinnedCleanup,executePinnedOrder,validatePlanObjects } from '../lib/pinned-executor.mjs';
 import { journalMutation,operationRecords } from '../lib/operation-journal.mjs';
 import { acquireExecution } from '../lib/execution-coordinator.mjs';
@@ -204,6 +205,56 @@ test('truncated yabai collections fall back to bounded single-object sampling',a
     const snapshot=await discoverState({displayBindings:{primary:'D'}},{executable,deadline:Date.now()+5000});
     assert.equal(snapshot.completeness,'complete');assert.equal(snapshot.displays.length,1);assert.equal(snapshot.spaces.length,1);
   }finally{await rm(directory,{recursive:true,force:true});}
+});
+test('a stable macOS display census recovers truncated yabai output when last is unavailable', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'spacewright-display-census-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const executable = join(directory, 'yabai');
+  const displays = [
+    { index: 1, uuid: 'TALL', frame: { x: 0, y: 0, w: 1000, h: 1400 }, spaces: [1] },
+    { index: 2, uuid: 'WIDE', frame: { x: 1000, y: 0, w: 1600, h: 1000 }, spaces: [2] }
+  ];
+  const nativeDisplays = [
+    { uuid: 'tall', layout: 'TALL:0:0:1000:1400:0' },
+    { uuid: 'wide', layout: 'WIDE:1000:0:1600:1000:0' }
+  ];
+  const ready = {
+    status: 'ready', displayUuids: nativeDisplays.map(row => row.uuid), displayLayout: nativeDisplays.map(row => row.layout)
+  };
+  const cases = [
+    { name: 'stable displays', replies: [ready, ready] },
+    { name: 'partial numbered query', replies: [ready], missingIndex: 2, error: /display 2 unavailable/ },
+    { name: 'different UUID at the same count', replies: [{ ...ready, displayUuids: ['tall', 'other'] }], error: /UUIDs disagree/ },
+    { name: 'physical layout changed', replies: [ready, { ...ready, displayLayout: ['changed', nativeDisplays[1].layout] }], error: /display configuration changed/ },
+    { name: 'Mission Control active', replies: [{ ...ready, status: 'mission_control_active' }], error: /Mission Control is active/ }
+  ];
+  for (const { name, replies, missingIndex, error } of cases) {
+    await t.test(name, async () => {
+      await writeFile(executable, `#!${process.execPath}
+const index = process.argv[6];
+if (index === undefined) { process.stdout.write('['); process.exit(0); }
+if (index === 'last') { console.error('could not locate the last display'); process.exit(1); }
+if (Number(index) === ${missingIndex ?? 0}) { console.error('display ' + index + ' unavailable'); process.exit(1); }
+console.log(JSON.stringify(${JSON.stringify(displays)}[Number(index) - 1]));
+`, { mode: 0o755 });
+      let samples = 0;
+      const result = await discoverDisplays({ executable, readDesktop: async () => replies[samples++] });
+      assert.equal(samples, replies.length);
+      assert.equal(result.unavailable, Boolean(error));
+      if (error) {
+        assert.match(result.message, error);
+        assert.deepEqual(result.displays, []);
+      } else {
+        assert.deepEqual(result.displays, displays);
+      }
+    });
+  }
+});
+test('Auto reports failed display discovery before attempting to match a setup', () => {
+  const snapshot = { completeness: 'partial', missingQueries: ['displays'],
+    message: 'live yabai discovery partial; missing displays (bulk displays query: truncated response)' };
+  assert.throws(() => resolvePlanContext(starterV3(), { snapshot, target: { kind: 'mode', id: 'auto' } }),
+    /missing displays.*bulk displays query/);
 });
 test('successful commands with mixed display, Space and window generations fail discovery', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'spacewright-inconsistent-desktop-'));
