@@ -103,6 +103,85 @@ test('adaptive expansion moves off the screen edge before recording a real size 
   assert.deepEqual(observations, [{ minHeight: 532 }]);
 });
 
+test('a resize clipped at the display edge does not supply application size evidence', async () => {
+  const display = screen(1200, 900);
+  const space = { index: 1, uuid: 'S', display: 1, label: 'coding', visible: true, focused: true };
+  const window = { id: 10, pid: 501, app: 'Code', processFingerprint: 'fixture-501',
+    display: 1, space: 1, frameVerified: true, visible: true, movable: true, resizable: true,
+    frame: { x: 600, y: 0, w: 250, h: 900 } };
+  const plan = { scope: 'workspace', workspaces: [{ workspaceId: 'coding', label: 'coding',
+    targetDisplay: display, targetSpace: space }], selectedWindows: [{ ...window, workspaceId: 'coding' }],
+    actions: [{ type: 'resize_window', adaptive: true, workspaceId: 'coding', role: 'editor', windowId: window.id,
+      geometry: { resize_abs: '600:450', move_abs: '600:0' } }] };
+  const discover = async () => ({ completeness: 'complete', capturedAt: new Date().toISOString(),
+    displays: [display], spaces: [space], windows: [structuredClone(window)] });
+  await assert.rejects(executePinnedWorkspace(plan, 'coding', {
+    discover,
+    recordAdaptiveMinimum: async () => assert.fail('edge clipping must not be recorded as an application minimum'),
+    mutate: async (args, intent, verify) => {
+      Object.assign(window.frame, { x: 850, w: 350, h: 550 });
+      return confirmDesktopMutation(verify, discover, { check: async () => {}, poll: async () => {}, delay: async () => {} });
+    }
+  }), /display edge clipped width/);
+});
+
+for (const change of ['focus settled', 'focus still changing', 'occupancy changed']) {
+  test(`Sidecar height observation after expanding width when ${change}`, async () => {
+    const main = screen(1440, 1800);
+    const sidecar = { ...screen(1314, 985, 1440), index: 2, uuid: 'SIDECAR' };
+    const mainSpace = { index: 1, uuid: 'M', display: 1, label: 'main', visible: true, focused: false };
+    const space = { index: 2, uuid: 'S', display: 2, label: 'calendar', visible: true, focused: true, windows: [138] };
+    const window = { id: 138, pid: 501, app: 'Reminders', processFingerprint: 'fixture-501',
+      display: 2, space: 2, frameVerified: true, visible: true, movable: true, resizable: true,
+      frame: { x: 2171, y: 35, w: 579, h: 946 } };
+    const plan = { scope: 'workspace', workspaces: [{ workspaceId: 'calendar', label: 'calendar',
+      targetDisplay: sidecar, targetSpace: space }], selectedWindows: [{ ...window, workspaceId: 'calendar' }],
+      actions: [{ type: 'resize_window', adaptive: true, workspaceId: 'calendar', role: 'reminders', windowId: 138,
+        geometry: { resize_abs: '1306:439', move_abs: '1444:542' } }] };
+    let resizeSamples = 0;
+    let resized = false;
+    const discover = async () => {
+      if (resized) resizeSamples++;
+      const observation = structuredClone(window);
+      // The last ordinary confirmation is still moving. Two subsequent
+      // reads can corroborate the clamped size without another command.
+      if (resized && resizeSamples === 5) observation.frame.y += 4;
+      const handedOff = resized && (change !== 'focus still changing' || resizeSamples <= 5);
+      const spaces = [{ ...mainSpace, focused: handedOff }, { ...space, focused: !handedOff,
+        ...(resized && change === 'occupancy changed' && { windows: [138, 200] }) }];
+      return { completeness: 'complete', capturedAt: new Date().toISOString(),
+        displays: [main, sidecar], spaces, windows: [observation] };
+    };
+    const commands = [], evidence = [];
+    await assert.rejects(executePinnedWorkspace(plan, 'calendar', {
+      discover,
+      recordAdaptiveMinimum: async observation => { evidence.push(observation); return true; },
+      mutate: async (args, intent, verify) => {
+        commands.push(args.slice(3));
+        if (args[3] === '--move') window.frame.x = 1444;
+        else {
+          Object.assign(window.frame, { w: 1306, h: 520 });
+          resized = true;
+        }
+        return confirmDesktopMutation(verify, discover, { check: async () => {}, poll: async () => {}, delay: async () => {} });
+      }
+    }), error => {
+      assert.equal(error.code, 'SPACEWRIGHT_GEOMETRY_PENDING');
+      const reason = change === 'focus settled' ? /saved for a fresh plan; desktop focus changed during resize/
+        : change === 'focus still changing' ? /size evidence rejected: desktop focus changed during observation/
+          : /size evidence rejected: target Space occupancy changed/;
+      assert.match(error.message, reason);
+      return true;
+    });
+    assert.deepEqual(commands, [['--move', 'abs:1444:35'], ['--resize', 'abs:1306:439']]);
+    assert.deepEqual(evidence.map(observation => observation.minimum), change === 'focus settled' ? [{ minHeight: 520 }] : []);
+    if (change === 'focus settled') {
+      assert.equal(evidence[0].evidence.minHeight.observed, 520);
+      assert.equal(evidence[0].evidence.minHeight.requested, 439);
+    }
+  });
+}
+
 function fixture(display) {
   const config = starterConfig();
   config.workspaces.coding.variants.solo.layout = structuredClone(adaptive);

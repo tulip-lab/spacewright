@@ -43,7 +43,7 @@ async function recentLabeledSpaces(stateRoot, limit) {
 
 // Seed the compact index from older installations once under the execution
 // lease. A verified relabel supersedes the old name for the same UUID.
-export async function rememberVerifiedLayout(stateRoot, snapshot, plan, receipts = [], observations = []) {
+export async function rememberVerifiedLayout(stateRoot, snapshot, plan, receipts = []) {
   const previous = await readVerifiedLayout(stateRoot);
   const knownSpaces = previous.indexed ? previous.spaces : await recentLabeledSpaces(stateRoot, 100);
   const observed = snapshot.spaces.filter(space => space.uuid && space.label && !space.ignoredDisplay);
@@ -59,16 +59,9 @@ export async function rememberVerifiedLayout(stateRoot, snapshot, plan, receipts
       ...(previous.sandbox?.configDigest === plan.configDigest ? previous.sandbox.receipts : [])
     ].filter((item, index, all) => all.findIndex(other => other.identity.id === item.identity.id) === index).slice(0, 128)
   } : previous.sandbox;
-  const minimumByWindow = new Map();
-  for (const item of [...observations, ...(previous.adaptiveMinimums || [])]) {
-    const key = JSON.stringify([item.configDigest, item.workspaceId, item.role, item.identity, item.displayUuid, item.spaceUuid, item.area]);
-    const current = minimumByWindow.get(key);
-    const minimum = current ? Object.fromEntries(['minWidth', 'minHeight'].map(axis => [
-      axis, Math.max(current.minimum[axis] || 0, item.minimum[axis] || 0)
-    ])) : item.minimum;
-    minimumByWindow.set(key, { ...item, minimum });
-  }
-  const adaptiveMinimums = [...minimumByWindow.values()].slice(0, 128);
+  // Preserve observations from older builds. New observations are stored
+  // independently in adaptive-minimums.json as soon as they are confirmed.
+  const adaptiveMinimums = previous.adaptiveMinimums;
   const next = { spaces: [...spaces.values()].slice(0, 256), sandbox, adaptiveMinimums };
   if (!previous.indexed || JSON.stringify({ spaces: previous.spaces, sandbox: previous.sandbox, adaptiveMinimums: previous.adaptiveMinimums }) !== JSON.stringify(next)) {
     await durableJson(historyFile(stateRoot), { schemaVersion: 1, ...next });

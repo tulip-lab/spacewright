@@ -12,6 +12,7 @@ import { durableJson, journalMutation, operationRoot } from './lib/operation-jou
 import { readJson } from './lib/execution-coordinator.mjs';
 import { consumeBudget } from './lib/execution-budget.mjs';
 import { ADAPTIVE_MINIMUM_EXIT } from './lib/adaptive-layout.mjs';
+import { saveAdaptiveMinimum } from './lib/adaptive-observations.mjs';
 import { preparationCommand,preparationDepartureCommand,verifyPreparation,axReferenceError,AX_UNAVAILABLE_EXIT } from './lib/adapter-preparation.mjs';
 const [action, executable, ...args] = process.argv.slice(2);
 const stateRoot = process.env.SPACEWRIGHT_STATE_ROOT;
@@ -96,11 +97,22 @@ try {
     };
     const dependencies={discover,discoverFocus,mutate,moveNativePosition,prepareCleanup,retryResize:()=>consumeBudget(stateRoot,'commandRetry'),
       retainSandboxGeometry,createdSpaces,registerCreated:spaces=>durableJson(createdFile,spaces)};
-    if (envelope.allowAdaptiveReplan) dependencies.recordAdaptiveMinimum = async receipt => {
+    dependencies.recordAdaptiveMinimum = async (receipt, frame) => {
       await assertExecutionAllowed(stateRoot);
       await checkDesktop();
+      await assertExecutionAllowed(stateRoot);
+      const observation = { ...receipt, configDigest: envelope.plan.configDigest };
+      await saveAdaptiveMinimum(stateRoot, observation);
       await durableJson(join(operationRoot(stateRoot, operationRunId), `adaptive-minimum-${receipt.identity.id}.json`),
-        { type: 'adaptive_minimum', ...receipt });
+        { type: 'adaptive_minimum', ...observation, frame });
+      return envelope.allowAdaptiveReplan;
+    };
+    if (envelope.allowAdaptiveReplan) dependencies.recordAdaptiveRetention = async receipt => {
+      await assertExecutionAllowed(stateRoot);
+      await checkDesktop();
+      await assertExecutionAllowed(stateRoot);
+      await durableJson(join(operationRoot(stateRoot, operationRunId), `adaptive-retention-${receipt.identity.id}.json`),
+        { type: 'adaptive_retention', ...receipt });
     };
     if(action==='prepare-operation') {
       let preparation=envelope.plan.preparations[Number(executable)];

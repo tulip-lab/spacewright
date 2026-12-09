@@ -24,6 +24,7 @@ import { assertWorkspaceSpaceContinuity } from './lib/finalization-policy.mjs';
 import { assertYabaiUnresponsive, createLabelCheckpoint, labelRecoveryPreview, recoverUnresponsiveYabai,
   recoverYabai, recoveryPreview } from './lib/yabai-recovery.mjs';
 import { ADAPTIVE_MINIMUM_EXIT } from './lib/adaptive-layout.mjs';
+import { sameAdaptiveWindowIdentity } from './lib/adaptive-observations.mjs';
 import { AX_UNAVAILABLE_EXIT, optionalAxRecoveryWindows } from './lib/adapter-preparation.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -286,7 +287,8 @@ async function assertExecutionContext(initial,effects = []) {
   const snapshot = await discover(initial.machine);
   assertLayoutContext(initial, snapshot, effects);
   const spaceLabelHints=Object.fromEntries(initial.plan.workspaces.filter(w=>w.targetSpace?.uuid).map(w=>[w.label,w.targetSpace.uuid]));
-  const comparison = compareState(snapshot, initial.desired, initial.machine, {spaceLabelHints, displayPrepared: initial.displayPrepared, adaptiveMinimums: initial.activeMinimums});
+  const comparison = compareState(snapshot, initial.desired, initial.machine, {spaceLabelHints, displayPrepared: initial.displayPrepared,
+    adaptiveMinimums: initial.activeMinimums, adaptiveRetentions: initial.adaptiveRetentions});
   const currentPlan = buildExecutionPlan(snapshot, initial.desired, comparison);
   if (!sameSelection(currentPlan, initial.plan)) {
     throw Object.assign(new Error('planned windows or ownership changed; replan required'), { code: WINDOWS_CHANGED });
@@ -443,7 +445,7 @@ async function assertRecoveryConfiguration(baseline) {
 }
 
 async function rememberLayout(context, snapshot, receipts) {
-  try { await rememberVerifiedLayout(stateRoot, snapshot, context.plan, receipts, context.adaptiveMinimums); }
+  try { await rememberVerifiedLayout(stateRoot, snapshot, context.plan, receipts); }
   catch (error) { process.stderr.write(`[WARN] Verified layout observations unavailable: ${error.message}\n`); }
   let checkpoint;
   try { checkpoint = createLabelCheckpoint(snapshot, hash(context.source)); }
@@ -553,12 +555,11 @@ async function applyPlan(target) {
       configDigest: flags['expected-config-digest'],
       snapshotId: flags['expected-snapshot-id']
     };
-    const allowAdaptiveReplan = !flags['no-reconcile'] && !expected.planId && !expected.configDigest
-      && !expected.snapshotId && initial.plan.recovery.automaticAttempts > 0;
+    const reviewedPlan = Boolean(expected.planId || expected.configDigest || expected.snapshotId);
+    const allowReconciliation = !reviewedPlan && !flags['no-reconcile'] && initial.plan.recovery.automaticAttempts > 0;
     const refreshWindows = ['mode', 'workspace'].includes(target.kind)
       && Boolean(initial.resolution && (initial.automatic || flags['expected-topology']))
-      && !expected.planId && !expected.configDigest && !expected.snapshotId && !flags['no-reconcile']
-      && initial.plan.recovery.automaticAttempts > 0;
+      && allowReconciliation;
     if (refreshWindows) {
       initial.contextSnapshot = initial.snapshot;
       initial.sandboxWindowIds = new Set(initial.plan.selectedWindows.filter(window => window.workspaceId === '__sandbox').map(window => window.id));
@@ -732,17 +733,19 @@ async function applyPlan(target) {
     }
     enterPhase('layout');
     if (initial.desired.workspaces.some(workspace => workspace.adaptiveLayout)) {
-      await writeExecutionEnvelope(journal.envelopeFile, initial, allowAdaptiveReplan && !automaticReplanUsed);
+      await writeExecutionEnvelope(journal.envelopeFile, initial, allowReconciliation && !automaticReplanUsed);
     }
     journal.exitCode = await runLayout(initial, journal, journalFile, 0, refreshWindows && !automaticReplanUsed);
     initial.sandboxGeometryRetained = journal.operations?.filter(item => item.type === 'sandbox_geometry_retained');
     assertNotCancelled();
     if (journal.exitCode !== 0) failedPhase = journal.phase;
     enterPhase('verification');
-    const replanMinimum = journal.exitCode === ADAPTIVE_MINIMUM_EXIT && allowAdaptiveReplan && !automaticReplanUsed;
+    const replanMinimum = journal.exitCode === ADAPTIVE_MINIMUM_EXIT && allowReconciliation && !automaticReplanUsed;
+    const adaptiveEvidence = replanMinimum ? journal.operations.filter(item =>
+      ['adaptive_minimum', 'adaptive_retention'].includes(item.type)) : [];
     if (replanMinimum) {
-      initial.adaptiveMinimums = journal.operations.filter(item => item.type === 'adaptive_minimum')
-        .map(item => ({ ...item, configDigest: initial.plan.configDigest }));
+      initial.activeMinimums = [...adaptiveEvidence.filter(item => item.type === 'adaptive_minimum'), ...initial.activeMinimums];
+      initial.adaptiveRetentions = adaptiveEvidence.filter(item => item.type === 'adaptive_retention');
     }
     if (replanMinimum && !initial.sandboxWindowIds) {
       initial.sandboxWindowIds = new Set(initial.plan.selectedWindows.filter(window => window.workspaceId === '__sandbox').map(window => window.id));
@@ -753,15 +756,28 @@ async function applyPlan(target) {
     journal.verification = verification.comparison;
     const windowChange = journal.exitCode === WINDOWS_CHANGED_EXIT || journal.exitCode === 0 && !sameSelection(verification.plan, initial.plan);
     const recoverWindowChange = refreshWindows && windowChange;
+    if (reviewedPlan && journal.exitCode === 0 && (windowChange || !verification.comparison.converged)) {
+      throw new Error('reviewed layout changed after execution; preview the current layout again');
+    }
     const reconcileGeometry = journal.exitCode === 0 && !windowChange && !verification.comparison.converged
       && verification.plan.executable && verification.plan.actions.length;
     if (replanMinimum) {
       await assertSavedConfiguration(initial);
       assertLayoutContext(initial, verification.snapshot, journal.effects);
-      if (!initial.adaptiveMinimums.length || initial.adaptiveMinimums.some(observation => {
+      if (!adaptiveEvidence.length || adaptiveEvidence.some(observation => {
         const layout = verification.plan.adaptiveLayouts?.find(item => item.workspaceId === observation.workspaceId);
         return JSON.stringify(layout?.area) !== JSON.stringify(observation.area);
       })) throw new Error('usable display area changed while adapting to the observed size');
+      for (const observation of adaptiveEvidence) {
+        const window = verification.snapshot.windows.find(item => item.id === observation.identity.id);
+        const space = verification.snapshot.spaces.find(item => item.index === window?.space);
+        const display = verification.snapshot.displays.find(item => item.index === window?.display);
+        if (!sameAdaptiveWindowIdentity(observation.identity, window) || !window.frameVerified
+          || space?.uuid !== observation.spaceUuid || display?.uuid !== observation.displayUuid
+          || JSON.stringify(window.frame) !== JSON.stringify(observation.frame)) {
+          throw new Error('observed window or its position changed while adapting; run the layout again');
+        }
+      }
       if (!verification.plan.executable) throw new Error(verification.plan.blockers.map(describeBlocker).join('; '));
       if (verification.plan.preparations.length || verification.plan.selectedWindows.some(window =>
         !initial.plan.selectedWindows.some(old => old.workspaceId === window.workspaceId && old.role === window.role && sameWindowIdentity(old, window)))
@@ -772,12 +788,13 @@ async function applyPlan(target) {
         throw new Error('planned windows or ownership changed while adapting to the observed size');
       }
     }
-    if (!automaticReplanUsed && (replanMinimum || recoverWindowChange || reconcileGeometry) && initial.plan.recovery.automaticAttempts > 0 && !flags['no-reconcile']) {
+    if (allowReconciliation && !automaticReplanUsed && (replanMinimum || recoverWindowChange || reconcileGeometry)) {
       enterPhase('reconciliation');
       await consumeBudget(stateRoot, 'reconciliation', { env: executionLease.env });
       const next = recoverWindowChange ? await sampleReplan(target, initial, journal.effects) : verification;
       const reconciliation = { type: 'reconciliation', status: 'running', startedAt: new Date().toISOString(),
-        reason: replanMinimum ? 'observed_window_minimum' : recoverWindowChange ? 'window_state_changed' : 'remaining_layout', remaining: next.comparison.counts, planId: next.plan.planId };
+        reason: replanMinimum ? adaptiveEvidence[0].type === 'adaptive_minimum' ? 'observed_window_minimum' : 'unconfirmed_optional_resize'
+          : recoverWindowChange ? 'window_state_changed' : 'remaining_layout', remaining: next.comparison.counts, planId: next.plan.planId };
       journal.steps.push(reconciliation);
       journal.reconciliationPlan = next.plan;
       (journal.planRelations ||= []).push({phase:'reconciliation',fromPlanId:initial.plan.planId,toPlanId:next.plan.planId});
