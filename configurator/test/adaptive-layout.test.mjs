@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { adaptiveArea, observedResizeMinimum, solveAdaptiveLayout } from '../lib/adaptive-layout.mjs';
 import { starterConfig, compileV2, validateV2 } from '../lib/config-v2.mjs';
 import { normalizeSnapshot, buildDesiredState, compareState, buildExecutionPlan, captureWorkspace } from '../lib/state-engine.mjs';
+import { confirmDesktopMutation, executePinnedWorkspace } from '../lib/pinned-executor.mjs';
 
 const lane = (weight, ...roles) => ({ weight, slots: roles.map(role => ({ weight: 1, roles: [role] })) });
 const adaptive = {
@@ -69,6 +70,37 @@ test('observations require a partially effective shrink and cannot confuse posit
   assert.equal(observedResizeMinimum(before, before, { w: 800, h: 510 }), null);
   assert.equal(observedResizeMinimum(before, { w: 1024, h: 700, x: 300 }, { w: 1024, h: 700 }), null);
   assert.equal(observedResizeMinimum(before, { w: 1200, h: 510 }, { w: 800, h: 510 }), null);
+});
+
+test('adaptive expansion moves off the screen edge before recording a real size limit', async () => {
+  const display = screen(1920, 1080);
+  const space = { index: 1, uuid: 'S', display: 1, label: 'control', visible: true, focused: true };
+  const window = { id: 151, pid: 501, app: 'KeePassXC', processFingerprint: 'fixture-501',
+    display: 1, space: 1, frameVerified: true, visible: true, movable: true, resizable: true,
+    frame: { x: 1098, y: 35, w: 818, h: 1041 } };
+  const selected = { ...window, workspaceId: 'control', selector: { movable: true, resizable: true } };
+  const plan = { scope: 'workspace', workspaces: [{ workspaceId: 'control', label: 'control',
+    targetDisplay: display, targetSpace: space }], selectedWindows: [selected], actions: [{
+    type: 'resize_window', adaptive: true, workspaceId: 'control', role: 'keepassx', windowId: window.id,
+    geometry: { resize_abs: '979:412', move_abs: '937:35' }
+  }] };
+  const discover = async () => ({
+    completeness: 'complete', capturedAt: new Date().toISOString(), displays: [display], spaces: [space], windows: [structuredClone(window)]
+  });
+  const commands = [], observations = [];
+  await assert.rejects(executePinnedWorkspace(plan, 'control', {
+    discover,
+    recordAdaptiveMinimum: async item => { observations.push(item.minimum); },
+    mutate: async (args, intent, verify) => {
+      commands.push(args.slice(3));
+      const [a, b] = args[4].slice(4).split(':').map(Number);
+      if (args[3] === '--move') Object.assign(window.frame, { x: a, y: b });
+      else Object.assign(window.frame, { w: Math.min(a, 1920 - window.frame.x), h: Math.max(b, 532) });
+      return confirmDesktopMutation(verify, discover, { check: async () => {}, poll: async () => {}, delay: async () => {} });
+    }
+  }), { code: 'SPACEWRIGHT_ADAPTIVE_MINIMUM' });
+  assert.deepEqual(commands, [['--move', 'abs:937:35'], ['--resize', 'abs:979:412']]);
+  assert.deepEqual(observations, [{ minHeight: 532 }]);
 });
 
 function fixture(display) {

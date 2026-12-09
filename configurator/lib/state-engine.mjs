@@ -689,7 +689,8 @@ export function buildExecutionPlan(snapshot, desired, comparison, options = {}) 
       const action = { type: 'resize_window', workspaceId: workspace.workspaceId, role: item.role,
         windowId: item.windowId, focusRetry: 'hidden_space_once' };
       if (workspace.adaptiveLayout) {
-        // Resize before moving so a large window is not moved against a screen edge.
+        // Shrink before the final move. The executor can move inward first
+        // when expanding from a screen edge would clip the requested size.
         Object.assign(action, { adaptive: true, focusBeforeResize: true, geometry: { resize_abs, move_abs } });
       } else if (move_abs || resize_abs) {
         action.geometry = { ...(item.grid && { grid: item.grid }), ...(move_abs && { move_abs }), ...(resize_abs && { resize_abs }) };
