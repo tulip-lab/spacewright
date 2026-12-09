@@ -153,7 +153,19 @@ function workspace_config_check --description "Validate the effective SpaceWrigh
         and (.apps | type == "object" and length > 0)
         and ([.apps[] | (.names | nonempty_strings)] | all)
         and (.layouts | type == "object" and length > 0)
-        and ([.layouts[] | type == "array" and length > 0 and all(.[]; valid_action)] | all)
+        and (. as $root | all(.layouts | to_entries[];
+            . as $layout
+            | ($layout.value | type == "array" and all(.[]; valid_action))
+            and (
+                ($layout.value | length > 0)
+                or (
+                    ($root.source_version | IN(2, 3))
+                    and ([$root.workspaces[] | select(.layout_ref == $layout.key)] | length > 0
+                        and all(.[]; .adaptive_layout == true and .runner == "generic_layout"))
+                    and all($root.workspaces[]; .primary_alone_layout_ref != $layout.key)
+                )
+            )
+        ))
         and (.workspaces | type == "object")
         and (. as $root | [.workspaces[] |
             (.label | type == "string" and length > 0)
@@ -163,6 +175,10 @@ function workspace_config_check --description "Validate the effective SpaceWrigh
             and ((.activation // {type:"always"}) as $activation | ($activation.type == "always") or ($activation.type == "windowPresent" and ($activation.role | type == "string" and length > 0)))
             and (.windows | type == "array" and length > 0 and all(.[]; valid_window($root.apps)))
             and (.layout_ref | type == "string" and $root.layouts[.] != null)
+            and ((.adaptive_layout // false) | type == "boolean")
+            and (if .adaptive_layout == true then
+                ($root.source_version | IN(2, 3)) and .runner == "generic_layout" and ($root.layouts[.layout_ref] | length == 0)
+                else true end)
             and ((.primary_alone_layout_ref // null) as $ref | $ref == null or $root.layouts[$ref] != null)
             and (
                 if (.runner | IN("office_document", "gtd_support")) then
