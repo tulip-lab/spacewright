@@ -7,6 +7,7 @@ import { fitGroups, fittedFrame, frameFits, frameOverlap, overlapAllowed, roleGr
 import { compileLayout,remapTallLayout,configuredWindows as windowsForVariant } from './config-v2.mjs';
 import { cleanupCandidates, hasVerifiedSandboxFrame, sandboxWorkspace, spaceProtectsCleanup, variantLabels,windowOccupiesSpace } from './finalization-policy.mjs';
 import { sameWindowIdentity } from './recovery.mjs';
+import { sameAdaptiveWindowIdentity } from './adaptive-observations.mjs';
 import { nativeOutlookLayout, optionalAxRecoveryWindows, preparationsFor, unavailableSupportWindows } from './adapter-preparation.mjs';
 import { geometryForSpace, gridFrame } from './grid-geometry.mjs';
 import { confirmedSetupFor, currentDisplayBindings } from './config-v3.mjs';
@@ -484,22 +485,30 @@ export function compareState(snapshot, desired, machine = {}, options = {}) {
     ]));
     if (nativeOutlook) roleSelections.helper = [nativeOutlook.window.id];
     const observedMinimums = {};
+    const heldRoles = [];
     if (workspace.adaptiveLayout && expectedDisplay) {
+      const area = JSON.stringify(adaptiveArea(expectedDisplay));
       for (const { desiredWindow, selected } of assignedRoles) {
         const observations = options.adaptiveMinimums?.filter(entry => entry.configDigest === desired.configDigest && entry.workspaceId === workspace.workspaceId
           && entry.role === desiredWindow.role && entry.displayUuid === expectedDisplay.uuid
-          && entry.spaceUuid === targetSpace?.uuid && selected[0]?.space === targetSpace?.index
-          && JSON.stringify(entry.area) === JSON.stringify(adaptiveArea(expectedDisplay))
-          && entry.identity?.processFingerprint && sameWindowIdentity(entry.identity, selected[0]));
+          && entry.spaceUuid === targetSpace?.uuid
+          && JSON.stringify(entry.area) === area
+          && sameAdaptiveWindowIdentity(entry.identity, selected[0]));
         if (observations?.length) observedMinimums[desiredWindow.role] = Object.fromEntries(['minWidth', 'minHeight']
           .map(key => [key, Math.max(0, ...observations.map(item => Number.isSafeInteger(item.minimum?.[key]) ? item.minimum[key] : 0))]));
+        const window = selected[0];
+        if (!desiredWindow.required && window?.frameVerified && window.space === targetSpace?.index
+          && options.adaptiveRetentions?.some(entry => entry.workspaceId === workspace.workspaceId
+            && entry.role === desiredWindow.role && entry.spaceUuid === targetSpace?.uuid && entry.displayUuid === expectedDisplay.uuid
+            && JSON.stringify(entry.area) === area && sameAdaptiveWindowIdentity(entry.identity, window)
+            && JSON.stringify(entry.frame) === JSON.stringify(window.frame))) heldRoles.push(desiredWindow.role);
       }
     }
     const adaptation = workspace.adaptiveLayout && fitEnabled && expectedDisplay && assignedRoles.length
       ? solveAdaptiveLayout(workspace.adaptiveLayout, expectedDisplay, roleSelections,
         assignedRoles.filter(item => item.desiredWindow.required).map(item => item.desiredWindow.role), observedMinimums,
         Object.fromEntries(assignedRoles.filter(({ selected }) => selected[0]?.space === targetSpace?.index)
-          .map(({ desiredWindow, selected }) => [desiredWindow.role, selected[0].frameVerified ? selected[0].frame : null])))
+          .map(({ desiredWindow, selected }) => [desiredWindow.role, selected[0].frameVerified ? selected[0].frame : null])), heldRoles)
       : null;
     if (adaptation) adaptiveLayouts.push({ workspaceId: workspace.workspaceId, ...adaptation });
     const effectiveLayout = adaptation ? adaptation.regions.map(({ role, frame, overlapWith }) => ({
@@ -517,7 +526,9 @@ export function compareState(snapshot, desired, machine = {}, options = {}) {
           ? `${item.id} needs ${item.needed.w}×${item.needed.h}` : `${item.id} conflicts with retained ${item.conflicts.join(', ')}`);
         drifts.push(drift('adaptive_window_retained', desiredWindow.required ? 'blocker' : 'warning', workspace, {
           role: desiredWindow.role, windowIds: selected.map(window => window.id),
-          message: `${workspace.label}: ${desiredWindow.role} has no slot in ${adaptation.candidate || 'a fitting layout'} (${[adaptation.area.w + '×' + adaptation.area.h + ' available', ...reasons].join(', ')})`
+          message: heldRoles.includes(desiredWindow.role)
+            ? `${workspace.label}: ${desiredWindow.role} stayed in place after an acknowledged resize left it unchanged; size refusal unconfirmed`
+            : `${workspace.label}: ${desiredWindow.role} has no slot in ${adaptation.candidate || 'a fitting layout'} (${[adaptation.area.w + '×' + adaptation.area.h + ' available', ...reasons].join(', ')})`
         }));
         if (!desiredWindow.required) for (const window of selected) retainWindow(window.id);
         continue;

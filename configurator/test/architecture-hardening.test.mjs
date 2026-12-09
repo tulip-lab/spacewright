@@ -60,6 +60,26 @@ function removeSpace(index) {
 }
 if(kind==='query') {
  const key=args[2].slice(2); let result=data[key];
+ if (key==='windows' && data.driftAfterVerifiedWorkspace) {
+  const runs = process.env.SPACEWRIGHT_STATE_ROOT + '/runs';
+  if (fs.existsSync(runs) && fs.readdirSync(runs).filter(name => name.endsWith('.json')).some(name => {
+   const journal = JSON.parse(fs.readFileSync(runs + '/' + name, 'utf8'));
+   return journal.steps?.some(step => step.action === 'workspace' && step.status === 'completed');
+  })) {
+   data.windows[0].frame.w = 960;
+   delete data.driftAfterVerifiedWorkspace;
+   save();
+  }
+ }
+ if (key==='windows' && data.moveAfterObservation) {
+  const runs = process.env.SPACEWRIGHT_STATE_ROOT + '/runs';
+  if (fs.existsSync(runs) && fs.readdirSync(runs).some(name => name.endsWith('.operations')
+    && fs.existsSync(runs + '/' + name + '/adaptive-minimum-10.json'))) {
+   data.windows[0].frame.x += 30;
+   delete data.moveAfterObservation;
+   save();
+  }
+ }
  if (key==='windows' && !args[3] && data.preflightBlip) {
   data.windowQueries=(data.windowQueries || 0)+1;
   if (data.windowQueries===2) result=[...result, data.preflightBlip];
@@ -86,6 +106,8 @@ if(kind==='query') {
 }
 fs.appendFileSync(process.env.MOCK_LOG,JSON.stringify(args)+'\\n');
 if(data.delay)Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,data.delay);
+const resizeExitCode = command==='--resize' && data.resizeExitCodes?.[args[2]];
+if(resizeExitCode)process.exit(resizeExitCode);
 if(data.fail || data.failId===Number(args[2]) || command==='--grid' && data.failGridId===Number(args[2])) process.exit(7);
 if(kind==='window') {
  const w=data.windows.find(w=>w.id===Number(args[2])); if(!w)process.exit(3);
@@ -1162,5 +1184,163 @@ test('adaptive apply observes a partial resize, replans once, and reuses the ver
   const pinned = JSON.parse(await readFile(result.journal, 'utf8'));
   assert.equal(result.status, 'failed');
   assert.ok(!pinned.steps.some(step => step.type === 'reconciliation'));
-  assert.ok(!pinned.operations.some(operation => operation.type === 'adaptive_minimum'));
+  assert.ok(pinned.operations.some(operation => operation.type === 'adaptive_minimum'));
+  assert.match(result.error, /preview or run the layout again/);
+  const current = JSON.parse((await f.cli(['apply', 'solo', '--dry-run', '--json'])).stdout);
+  assert.equal(current.plan.adaptiveLayouts[0].regions[0].frame.w, 750);
+  await f.setData(data => { data.windows[0].pid = process.ppid; });
+  const replaced = JSON.parse((await f.cli(['apply', 'solo', '--dry-run', '--json'])).stdout);
+  assert.equal(replaced.plan.adaptiveLayouts[0].regions[0].frame.w, 550);
+  await f.setData(data => { data.windows[0].pid = process.pid; });
+  config.workspaces.coding.variants.solo.layout.candidates[0].id = 'reviewed_columns';
+  await writeFile(join(f.configRoot, 'config.v2.json'), JSON.stringify(config));
+  const edited = JSON.parse((await f.cli(['apply', 'solo', '--dry-run', '--json'])).stdout);
+  assert.equal(edited.plan.adaptiveLayouts[0].candidate, 'reviewed_columns');
+  assert.equal(edited.plan.adaptiveLayouts[0].regions[0].frame.w, 550);
 });
+
+async function adaptiveFixture(t, updateConfig = () => {}) {
+  const config = starterConfig();
+  config.modes.solo.displays = [{ role: 'primary', workspaceOrder: ['coding'] }];
+  const lanes = ['editor', 'assistant'].map(role => ({ weight: 1, slots: [{ weight: 1, roles: [role] }] }));
+  config.workspaces.coding.variants.solo.layout = { type: 'adaptive', candidates: [
+    { id: 'columns', direction: 'columns', lanes }, { id: 'rows', direction: 'rows', lanes }
+  ] };
+  updateConfig(config);
+  const f = await fixture(config);
+  t.after(f.close);
+  await f.setData(data => {
+    Object.assign(data.spaces[0], { 'has-focus': true, 'is-visible': true });
+    Object.assign(data.windows[0], { pid: process.pid, frame: { x: 0, y: 0, w: 1000, h: 450 } });
+    data.windows.push({ ...data.windows[0], id: 20, app: config.apps[config.workspaces.coding.windows.assistant.app].match.appNames[0] });
+    data.minimumWidths = { 10: 750, 20: 650 };
+  });
+  return f;
+}
+
+test('a second size refusal preserves both observations and a new run chooses rows', async t => {
+  const f = await adaptiveFixture(t);
+  let first;
+  await assert.rejects(f.cli(['apply', 'solo', '--json']), error => {
+    first = JSON.parse(error.stdout);
+    return first.status === 'failed';
+  });
+  const journal = JSON.parse(await readFile(first.journal, 'utf8'));
+  assert.equal(journal.steps.filter(step => step.type === 'reconciliation').length, 1);
+  const indexPath = join(f.stateRoot, 'adaptive-minimums.json');
+  const index = await readFile(indexPath, 'utf8');
+  const observations = JSON.parse(index).observations;
+  assert.deepEqual(observations.map(item => item.minimum.minWidth).sort(), [650, 750]);
+  for (const observation of observations) {
+    assert.equal(observation.spaceUuid, 'S');
+    assert.equal(observation.displayUuid, 'D');
+    assert.match(observation.identity.processHash, /^[a-f0-9]{64}$/);
+    assert.equal(observation.identity.processFingerprint, undefined);
+    assert.equal(observation.evidence.minWidth.exitCode, 0);
+    assert.equal(observation.evidence.minWidth.observed, observation.minimum.minWidth);
+  }
+  await assert.rejects(readFile(join(f.stateRoot, 'verified-layout.json')), { code: 'ENOENT' });
+  const attempts = (await f.commands()).filter(args => args[3] === '--resize');
+  assert.deepEqual(attempts.map(args => args.slice(2)), [['10', '--resize', 'abs:600:900'], ['20', '--resize', 'abs:450:900']]);
+
+  const preview = JSON.parse((await f.cli(['apply', 'solo', '--dry-run', '--json'])).stdout);
+  assert.equal(preview.plan.adaptiveLayouts[0].candidate, 'rows');
+  assert.equal(await readFile(indexPath, 'utf8'), index);
+  const second = JSON.parse((await f.cli(['apply', 'solo', '--json'])).stdout);
+  assert.equal(second.status, 'completed');
+  assert.equal(second.plan.adaptiveLayouts[0].candidate, 'rows');
+  const commands = await f.commands();
+  assert.deepEqual(commands.filter(args => args[3] === '--resize').slice(2).map(args => args[4]),
+    ['abs:1200:450', 'abs:1200:450']);
+  const third = JSON.parse((await f.cli(['apply', 'solo', '--json'])).stdout);
+  assert.equal(third.noop, true);
+  assert.deepEqual(await f.commands(), commands);
+});
+
+for (const [exitCode, status] of [[124, 'timed_out'], [130, 'cancelled']]) {
+  test(`a ${status} resize after reconciliation preserves the first size observation`, async t => {
+    const f = await adaptiveFixture(t);
+    await f.setData(data => { data.resizeExitCodes = { 20: exitCode }; });
+    await assert.rejects(f.cli(['apply', 'solo', '--json']), error => {
+      assert.equal(error.code, exitCode);
+      assert.equal(JSON.parse(error.stdout).status, status);
+      return true;
+    });
+    const preview = JSON.parse((await f.cli(['apply', 'solo', '--dry-run', '--json'])).stdout);
+    assert.equal(preview.plan.adaptiveLayouts[0].regions[0].frame.w, 750);
+    assert.deepEqual((await f.commands()).filter(args => args[3] === '--resize').map(args => args[4]), ['abs:600:900', 'abs:450:900']);
+    await assert.rejects(readFile(join(f.stateRoot, 'verified-layout.json')), { code: 'ENOENT' });
+  });
+}
+
+test('no-reconcile persists a confirmed size without changing the original plan', async t => {
+  const f = await adaptiveFixture(t);
+  await assert.rejects(f.cli(['apply', 'solo', '--no-reconcile', '--json']), asyncError => {
+    assert.match(JSON.parse(asyncError.stdout).error, /observed application size constraint/);
+    return true;
+  });
+  assert.deepEqual((await f.commands()).filter(args => args[3] === '--resize').map(args => args[4]), ['abs:600:900']);
+  const preview = JSON.parse((await f.cli(['apply', 'solo', '--dry-run', '--json'])).stdout);
+  assert.equal(preview.plan.adaptiveLayouts[0].regions[0].frame.w, 750);
+});
+
+test('a reviewed plan stops when a verified window drifts before final verification', async t => {
+  const f = await adaptiveFixture(t);
+  await f.setData(data => {
+    data.windows.pop();
+    delete data.minimumWidths;
+    data.driftAfterVerifiedWorkspace = true;
+  });
+  const args = ['apply', 'coding', 'solo', '--json'];
+  const preview = JSON.parse((await f.cli([...args, '--dry-run'])).stdout);
+  let result;
+  await assert.rejects(f.cli([...args, `--expected-plan-id=${preview.plan.planId}`,
+    `--expected-config-digest=${preview.plan.configDigest}`, `--expected-snapshot-id=${preview.plan.snapshotId}`]), error => {
+    result = JSON.parse(error.stdout);
+    assert.equal(result.status, 'failed');
+    assert.match(result.error, /preview the current layout again/);
+    return true;
+  });
+  const journal = JSON.parse(await readFile(result.journal, 'utf8'));
+  assert.equal(journal.verification.converged, false);
+  assert.equal(journal.steps.some(step => step.type === 'reconciliation'), false);
+  assert.deepEqual((await f.commands()).filter(args => args[3] === '--resize').map(args => args[4]), ['abs:1200:900']);
+});
+
+test('adaptive reconciliation stops when the observed window moves after confirmation', async t => {
+  const f = await adaptiveFixture(t);
+  await f.setData(data => { data.moveAfterObservation = true; });
+  await assert.rejects(f.cli(['apply', 'solo', '--json']), error => {
+    assert.match(JSON.parse(error.stdout).error, /observed window or its position changed/);
+    return true;
+  });
+  assert.deepEqual((await f.commands()).filter(args => args[3] === '--resize').map(args => args[4]), ['abs:600:900']);
+  const preview = JSON.parse((await f.cli(['apply', 'solo', '--dry-run', '--json'])).stdout);
+  assert.equal(preview.plan.adaptiveLayouts[0].regions[0].frame.w, 750);
+});
+
+for (const required of [true, false]) {
+  test(`an acknowledged but unchanged resize for a ${required ? 'required' : 'safely retained optional'} window supplies no minimum`, async t => {
+    const f = await adaptiveFixture(t, config => { config.workspaces.coding.windows.editor.required = required; });
+    await f.setData(data => {
+      data.windows.pop();
+      data.windows[0].frame.w = 1200;
+      data.ineffectiveWindowId = 10;
+    });
+    const run = f.cli(['apply', 'solo', '--json']);
+    if (required) {
+      await assert.rejects(run, error => {
+        assert.match(JSON.parse(error.stdout).error, /window remained unchanged.*size refusal unconfirmed/);
+        return true;
+      });
+    } else {
+      const result = JSON.parse((await run).stdout);
+      assert.equal(result.status, 'completed');
+      const journal = JSON.parse(await readFile(result.journal, 'utf8'));
+      assert.deepEqual(journal.reconciliationPlan.adaptiveLayouts[0].retained, ['editor']);
+      assert.ok(journal.verification.drifts.some(drift => /size refusal unconfirmed/.test(drift.message)));
+    }
+    assert.deepEqual((await f.commands()).filter(args => args[3] === '--resize').map(args => args[4]), ['abs:1200:900']);
+    await assert.rejects(readFile(join(f.stateRoot, 'adaptive-minimums.json')), { code: 'ENOENT' });
+  });
+}

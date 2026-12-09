@@ -86,7 +86,13 @@ export function observedResizeMinimum(before, actual, requested) {
   return Object.keys(minimum).length ? minimum : null;
 }
 
-export function solveAdaptiveLayout(layout, display, selected, required, observed = {}, currentFrames = {}) {
+export function clippedResizeAxes(actual, requested, bounds) {
+  return [['width', 'x', 'w'], ['height', 'y', 'h']].filter(([, origin, length]) =>
+    requested[length] > actual[length] + 2
+    && Math.abs(actual[origin] + actual[length] - bounds[origin] - bounds[length]) <= 2).map(([axis]) => axis);
+}
+
+export function solveAdaptiveLayout(layout, display, selected, required, observed = {}, currentFrames = {}, holdRoles = []) {
   const area = adaptiveArea(display);
   const minima = (role, axis) => {
     const key = axis === 'w' ? 'minWidth' : 'minHeight';
@@ -97,7 +103,7 @@ export function solveAdaptiveLayout(layout, display, selected, required, observe
     const columns = candidate.direction === 'columns';
     const major = columns ? 'w' : 'h', minor = columns ? 'h' : 'w';
     const lanes = candidate.lanes.map(lane => ({
-      ...lane, slots: lane.slots.map(slot => ({ ...slot, roles: slot.roles.filter(role => selected[role]?.length) }))
+      ...lane, slots: lane.slots.map(slot => ({ ...slot, roles: slot.roles.filter(role => selected[role]?.length && !holdRoles.includes(role)) }))
         .filter(slot => slot.roles.length)
     })).filter(lane => lane.slots.length);
     const roles = lanes.flatMap(lane => lane.slots.flatMap(slot => slot.roles));
@@ -131,7 +137,7 @@ export function solveAdaptiveLayout(layout, display, selected, required, observe
       && Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y) > 2;
     const conflicts = retained.filter(role => Object.hasOwn(currentFrames, role) && regions.some(region => {
       const existing = currentFrames[role], previous = currentFrames[region.role];
-      return !existing || overlap(region.frame, existing) && (!previous || !overlap(previous, existing));
+      return !existing || overlap(region.frame, existing) && (holdRoles.includes(role) || !previous || !overlap(previous, existing));
     }));
     if (conflicts.length) {
       rejected.push({ id: candidate.id, conflicts });

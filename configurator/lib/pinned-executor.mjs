@@ -3,7 +3,9 @@ import { hasVerifiedSandboxFrame, spaceProtectsCleanup, windowOccupiesSpace } fr
 import { selectorResult,assertWindowCensus,WINDOWS_CHANGED } from './window-policy.mjs';
 import { geometryMatches } from './state-engine.mjs';
 import { geometryForSpace } from './grid-geometry.mjs';
-import { adaptiveArea, adaptiveResizeAnchor, observedResizeMinimum } from './adaptive-layout.mjs';
+import { adaptiveArea, adaptiveResizeAnchor, clippedResizeAxes, observedResizeMinimum } from './adaptive-layout.mjs';
+import { adaptiveWindowIdentity } from './adaptive-observations.mjs';
+import { desktopStateError } from './discovery.mjs';
 
 export async function confirmPendingMutation(verify, discover, {poll, check, delay=ms=>new Promise(resolve=>setTimeout(resolve,ms))}) {
   for(let attempt=0;attempt<5;attempt++) {
@@ -126,14 +128,63 @@ function resizeFocusContext(snapshot, space) {
   return { target, returnTo };
 }
 
-function geometryError(expected, result) {
+function geometryError(expected, result, adaptive = false) {
   const positionMismatch = result.delta?.x > 2 || result.delta?.y > 2;
   const sizeMismatch = result.delta?.w > 2 || result.delta?.h > 2;
   const kind = positionMismatch && sizeMismatch ? 'position and size mismatch'
-    : positionMismatch ? 'position mismatch' : sizeMismatch ? 'size mismatch (check the application minimum window size)' : 'unverified geometry';
+    : positionMismatch ? 'position mismatch'
+      : sizeMismatch ? (adaptive ? 'size mismatch; cause unconfirmed' : 'size mismatch (check the application minimum window size)')
+        : 'unverified geometry';
   return Object.assign(new Error(`window geometry postcondition failed for ${expected.app} (${expected.id}): expected ${JSON.stringify(result.expected)}, actual ${JSON.stringify(result.actual)}; ${kind}`), {
     code: 'SPACEWRIGHT_GEOMETRY_PENDING', positionOnly: positionMismatch && !sizeMismatch
   });
+}
+
+function framesAgree(previous, current) {
+  return ['x', 'y', 'w', 'h'].every(axis => Math.abs(previous[axis] - current[axis]) <= 2);
+}
+
+function resizeEvidenceIssue({ window, space, display }) {
+  if (!space.visible) return 'target Space is not visible';
+  if (space.occupancyUnknown) return 'target Space occupancy is unconfirmed';
+  if (window.display !== display.index) return 'window is no longer on the target display';
+  if (!window.visible || window.hidden || window.minimized) return 'window is hidden or minimized';
+  if (!window.frameVerified || window.axFrameUnavailable || window.frame.w <= 0 || window.frame.h <= 0) return 'window frame is unverified';
+  if (window.nativeFullscreen || window.sticky) return 'window layout mode is no longer eligible';
+  if (!window.movable || !window.resizable) return 'window no longer reports move and resize support';
+  return null;
+}
+
+async function corroborateResizeEvidence(before, last, rediscover, error) {
+  const reject = reason => {
+    error.message += `; size evidence rejected: ${reason}`;
+    throw error;
+  };
+  const check = sample => {
+    if (before.desktop || sample.desktop) {
+      const desktopIssue = desktopStateError(sample.desktop, before.desktop?.displayLayout);
+      if (desktopIssue) reject(desktopIssue.message);
+    }
+    const issue = resizeEvidenceIssue(sample);
+    if (issue) reject(issue);
+    if (before.space.layout !== sample.space.layout) reject('target Space layout changed');
+    if (JSON.stringify(before.space.windows) !== JSON.stringify(sample.space.windows)) reject('target Space occupancy changed');
+  };
+  check(before);
+  if (!last) reject('no comparable frame after the acknowledged resize');
+  check(last);
+  let current = await rediscover();
+  check(current);
+  if (last.focus !== current.focus) reject('desktop focus changed during observation');
+  if (!framesAgree(last.window.frame, current.window.frame)) {
+    // Let transient frame changes settle using one additional read, without replaying the resize.
+    const settled = await rediscover();
+    check(settled);
+    if (current.focus !== settled.focus) reject('desktop focus changed during observation');
+    if (!framesAgree(current.window.frame, settled.window.frame)) reject('window frame did not stabilize');
+    current = settled;
+  }
+  return current;
 }
 
 async function resizeWithFocusRetry({ before, resolve, apply, query, discover, mutate, retry, keepFocus, canRetainSandbox }, allowFocusRetry) {
@@ -175,7 +226,7 @@ async function resizeWithFocusRetry({ before, resolve, apply, query, discover, m
   }
 }
 
-export async function executePinnedWorkspace(plan,workspaceId,{discover: discoverState,discoverFocus,mutate,moveNativePosition,retryResize,retainSandboxGeometry,recordAdaptiveMinimum,createdSpaces={},registerCreated=async()=>{}}) {
+export async function executePinnedWorkspace(plan,workspaceId,{discover: discoverState,discoverFocus,mutate,moveNativePosition,retryResize,retainSandboxGeometry,recordAdaptiveMinimum,recordAdaptiveRetention,createdSpaces={},registerCreated=async()=>{}}) {
   const byId=plan.workspaces.filter(w=>w.workspaceId===workspaceId);
   const matches=byId.length?byId:plan.workspaces.filter(w=>w.runtimeId===workspaceId);
   if(matches.length!==1)throw new Error('workspace outside fixed plan or runtime id is ambiguous');
@@ -235,6 +286,7 @@ export async function executePinnedWorkspace(plan,workspaceId,{discover: discove
   try {
     for(const expected of selected) {
       const actions=plan.actions.filter(a=>a.windowId===expected.id && a.workspaceId===workspace.workspaceId);
+      const originalWindow = snapshot.windows.find(window => window.id === expected.id);
       if(creating && !actions.some(a=>a.type==='move_window'))actions.unshift({type:'move_window'});
       for(const action of actions) {
         const snapshot = initialSnapshot || complete(await discover());
@@ -264,19 +316,17 @@ export async function executePinnedWorkspace(plan,workspaceId,{discover: discove
               if (windows.length !== 1 || !sameWindowIdentity(expected, window) || window.space !== space.index || space.display !== display.index) {
                 throw new Error('planned resize window or Space changed; replan required');
               }
-              return { space, display, window };
+              const focus = snapshot.spaces.filter(candidate => candidate.focused).map(candidate => candidate.uuid).sort().join(',');
+              return { space, display, window, focus, desktop: snapshot.desktop };
             };
             const layout=op==='--grid'?{grid:value}:op==='--move'?{move_abs:value}:{resize_abs:value};
-            let previousFailure, repeatedFailure = false;
+            let lastFailure;
             const verify = s => {
-              const { window: live, display } = resolve(s);
-              const result=geometryMatches(live,display,layout);
+              const current = resolve(s);
+              const result=geometryMatches(current.window,current.display,layout);
               if(!result.matches) {
-                const observed = result.comparable && !live.axFrameUnavailable && live.visible
-                  ? JSON.stringify(result.actual) : null;
-                repeatedFailure = Boolean(observed && observed === previousFailure);
-                previousFailure = observed;
-                throw geometryError(expected, result);
+                lastFailure = current;
+                throw geometryError(expected, result, action.adaptive);
               }
               return true;
             };
@@ -291,7 +341,8 @@ export async function executePinnedWorkspace(plan,workspaceId,{discover: discove
               return mutate(['-m','window',String(expected.id),operation,argument], geometryIntent(window), confirm);
             };
             let correctedPosition = false;
-            const apply = async ({window,space,display}) => {
+            const apply = async before => {
+              let {window,space,display} = before;
               if (action.adaptive && geometryMatches(window, display, layout).matches) return;
               if (action.adaptive && op === '--resize' && window.frameVerified && window.display === display.index) {
                 const planned = geometryMatches(window, display, action.geometry).expected;
@@ -304,23 +355,56 @@ export async function executePinnedWorkspace(plan,workspaceId,{discover: discove
                     return true;
                   });
                   // Measure size limits from the state after the position change.
-                  ({window,space,display} = resolve(await discover()));
+                  before = resolve(await discover());
+                  ({window,space,display} = before);
                 }
               }
+              lastFailure = null;
               try { await issueGeometry(op,value,window); }
               catch (error) {
-                if (action.adaptive && op === '--resize' && recordAdaptiveMinimum && repeatedFailure
-                  && error.code === 'SPACEWRIGHT_GEOMETRY_PENDING' && expected.processFingerprint && space.visible) {
-                  const current = resolve(await discover());
+                if (action.adaptive && op === '--resize' && error.code === 'SPACEWRIGHT_GEOMETRY_PENDING') {
+                  const current = await corroborateResizeEvidence(before, lastFailure, async () => resolve(await discover()), error);
                   const result = geometryMatches(current.window, current.display, layout);
-                  const minimum = result.comparable && current.window.visible && !current.window.axFrameUnavailable
-                    && current.window.display === current.display.index && JSON.stringify(result.actual) === previousFailure
-                    ? observedResizeMinimum(window.frame, result.actual, result.expected) : null;
-                  if (minimum) {
-                    await recordAdaptiveMinimum({ workspaceId: workspace.workspaceId, role: action.role, identity: expected,
-                      displayUuid: display.uuid, spaceUuid: uuid, area: adaptiveArea(display), minimum });
-                    throw Object.assign(error, { code: 'SPACEWRIGHT_ADAPTIVE_MINIMUM' });
+                  const edge = clippedResizeAxes(result.actual, result.expected, display.frame);
+                  if (edge.length) {
+                    error.message = `display edge clipped ${edge.join(' and ')} for ${expected.app} (${expected.id}): expected ${JSON.stringify(result.expected)}, actual ${JSON.stringify(result.actual)}`;
+                    throw error;
                   }
+                  const focusChanged = before.focus !== current.focus;
+                  const { id, app, processFingerprint } = expected;
+                  const context = { workspaceId: workspace.workspaceId, role: action.role, identity: adaptiveWindowIdentity(expected),
+                    displayUuid: display.uuid, spaceUuid: uuid, area: adaptiveArea(display) };
+                  const minimum = observedResizeMinimum(window.frame, result.actual, result.expected);
+                  if (minimum) {
+                    if (!processFingerprint || !recordAdaptiveMinimum) {
+                      error.message += '; size evidence rejected: persistent window identity or size recorder unavailable';
+                      throw error;
+                    }
+                    const evidence = Object.fromEntries([['minWidth','w'], ['minHeight','h']]
+                      .filter(([key]) => Object.hasOwn(minimum, key)).map(([key, axis]) => [key, {
+                        operation: 'resize_abs', exitCode: 0, before: window.frame[axis],
+                        requested: result.expected[axis], observed: result.actual[axis], observedAt: new Date().toISOString()
+                      }]));
+                    const replan = await recordAdaptiveMinimum({ ...context, minimum, evidence }, result.actual);
+                    error.message = `observed application size constraint for ${app} (${id}): ${JSON.stringify(minimum)}; saved for a fresh plan`;
+                    if (focusChanged) error.message += '; desktop focus changed during resize';
+                    if (replan !== false && !focusChanged) error.code = 'SPACEWRIGHT_ADAPTIVE_MINIMUM';
+                    else error.message += '; preview or run the layout again';
+                    throw error;
+                  }
+                  if (framesAgree(window.frame, result.actual)) {
+                    error.message = `resize acknowledged but the window remained unchanged for ${app} (${id}); size refusal unconfirmed`;
+                    const role = workspace.windows?.find(item => item.role === action.role);
+                    if (!focusChanged && role && !role.required && !creating && processFingerprint && recordAdaptiveRetention
+                      && originalWindow?.frameVerified && originalWindow.space === current.space.index && originalWindow.display === display.index
+                      && framesAgree(originalWindow.frame, result.actual)) {
+                      await recordAdaptiveRetention({ ...context, frame: result.actual });
+                      error.code = 'SPACEWRIGHT_ADAPTIVE_MINIMUM';
+                    }
+                  } else {
+                    error.message = `resize changed the frame for ${app} (${id}), but the requested size was not confirmed; size refusal unconfirmed. Expected ${JSON.stringify(result.expected)}, actual ${JSON.stringify(result.actual)}`;
+                  }
+                  throw error;
                 }
                 if (op!=='--grid' || !error.positionOnly || !space.visible || !retryResize || correctedPosition) throw error;
                 const current=resolve(await discover());

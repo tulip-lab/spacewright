@@ -4,6 +4,7 @@ import { currentDisplayBindings, resolveModeTransition, resolveV3 } from './conf
 import { readSpaceLabelHints, readVerifiedLayout } from './space-label-history.mjs';
 import { buildDesiredState, buildExecutionPlan, compareState, rebindSnapshotDisplays } from './state-engine.mjs';
 import { desktopStateError } from './discovery.mjs';
+import { readAdaptiveMinimums } from './adaptive-observations.mjs';
 
 import { compileV2 } from './config-v2.mjs';
 
@@ -17,6 +18,7 @@ export function resolvePlanContext(portableConfig, { machine, hardware, snapshot
   if (portableConfig.version !== 3) {
     return { config: portableConfig, machine, snapshot, target, runtime: compileV2(portableConfig), resolution: null, automatic };
   }
+  if (snapshot.missingQueries?.includes('displays')) throw new Error(snapshot.message || 'display discovery is unavailable');
   const resolution = displayTransition
     ? resolveModeTransition(portableConfig, { machine, hardware, snapshot, mode: target.mode })
     : resolveV3(portableConfig, { machine, hardware, snapshot });
@@ -30,11 +32,12 @@ export function resolvePlanContext(portableConfig, { machine, hardware, snapshot
 }
 
 export async function planDesktop({ config, runtime, target, snapshot, machine, stateRoot, signal,
-  contextSnapshot, sandboxWindowIds, sandboxGeometryRetained, displayProfile, displayPrepared, attemptedOptionalWindows, allowOptionalAxRecovery, adaptiveMinimums = [] }) {
+  contextSnapshot, sandboxWindowIds, sandboxGeometryRetained, displayProfile, displayPrepared, attemptedOptionalWindows,
+  allowOptionalAxRecovery, activeMinimums: frozenMinimums, adaptiveRetentions = [] }) {
   const layout = await readVerifiedLayout(stateRoot);
-  const activeMinimums = [...adaptiveMinimums, ...(layout.adaptiveMinimums || [])];
+  const activeMinimums = frozenMinimums ?? [...await readAdaptiveMinimums(stateRoot), ...(layout.adaptiveMinimums || [])];
   const options = { contextSnapshot, sandboxWindowIds, displayBindings: currentDisplayBindings(snapshot, machine),
-    displayKinds: machine.displayKinds, adaptiveMinimums: activeMinimums };
+    displayKinds: machine.displayKinds, adaptiveMinimums: activeMinimums, adaptiveRetentions };
   let desired = buildDesiredState(config, runtime, target, snapshot, options);
   const spaceLabelHints = await readSpaceLabelHints(stateRoot, desired, snapshot, undefined, layout);
   if (Object.keys(spaceLabelHints).length) {
@@ -58,7 +61,7 @@ export async function planDesktop({ config, runtime, target, snapshot, machine, 
     ...(snapshot.desktop && { desktopIssue: desktopStateError(snapshot.desktop) }) };
   const savedReceipts = layout.sandbox?.configDigest === desired.configDigest ? layout.sandbox.receipts : [];
   const comparison = compareState(snapshot, desired, machine, {
-    ...planning, spaceLabelHints, adaptiveMinimums: activeMinimums,
+    ...planning, spaceLabelHints, adaptiveMinimums: activeMinimums, adaptiveRetentions,
     sandboxGeometryRetained: [...(sandboxGeometryRetained || []), ...savedReceipts]
   });
   const plan = buildExecutionPlan(snapshot, desired, comparison, planning);
