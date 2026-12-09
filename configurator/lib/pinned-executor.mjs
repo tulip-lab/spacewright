@@ -3,7 +3,8 @@ import { hasVerifiedSandboxFrame, spaceProtectsCleanup, windowOccupiesSpace } fr
 import { selectorResult,assertWindowCensus,WINDOWS_CHANGED } from './window-policy.mjs';
 import { geometryMatches } from './state-engine.mjs';
 import { geometryForSpace } from './grid-geometry.mjs';
-import { adaptiveArea, adaptiveResizeAnchor, clippedResizeAxes, observedResizeMinimum } from './adaptive-layout.mjs';
+import { adaptiveArea, adaptivePlacementFrames, adaptiveResizeAnchor, clippedResizeAxes, observedResizeMinimum } from './adaptive-layout.mjs';
+import { describeOccupancyConflicts, framesWithinTolerance, layoutOccupants, occupancyConflicts, spaceRelocationConflicts, verifiedWindowFrame } from './layout-occupancy.mjs';
 import { adaptiveWindowIdentity } from './adaptive-observations.mjs';
 import { desktopStateError } from './discovery.mjs';
 
@@ -76,6 +77,57 @@ function spaceFor(snapshot,uuid,labels) {
   const space=snapshot.spaces.find(s=>s.uuid===uuid);
   if(!space || space.ignoredDisplay || snapshot.spaces.filter(s=>s.uuid===uuid).length!==1 || !labels.includes(space.label) || snapshot.spaces.filter(s=>s.label===space.label && space.label).length>1)throw new Error('planned Space identity/label changed; replan required');
   return space;
+}
+
+function adaptiveOccupancyGuard(plan, workspace) {
+  const layout = plan.adaptiveLayouts?.find(item => item.workspaceId === workspace.workspaceId);
+  const movesSpace = workspace.adaptiveLayout && plan.actions.some(action => action.workspaceId === workspace.workspaceId && action.type === 'move_space');
+  if (!layout?.candidate && !movesSpace) return null;
+  const placements = (layout?.regions || []).map(region => ({
+    ...region, identity: plan.selectedWindows.find(window => window.workspaceId === workspace.workspaceId && window.role === region.role)
+  }));
+  const ids = new Set(placements.map(({ identity }) => identity.id));
+  const assertNoConflicts = (space, conflicts) => {
+    if (conflicts.length) throw new Error(`${describeOccupancyConflicts(workspace.label, space?.uuid, conflicts)}; replan required`);
+  };
+  const check = (snapshot, space, display, before, proposed) => {
+    const obstacles = layoutOccupants(snapshot, space, display, plan.nonoccupyingGhostApps)
+      .filter(({ windowId }) => !ids.has(windowId));
+    assertNoConflicts(space, occupancyConflicts(space, obstacles, before, proposed));
+  };
+  const verifyWorkspace = (snapshot, space, display, finalizing = false) => {
+    if (finalizing && space.display !== display.index) throw new Error('planned adaptive Space changed display; replan required');
+    if (space && movesSpace && space.display !== display.index) {
+      assertNoConflicts(space, spaceRelocationConflicts(snapshot, space, plan.nonoccupyingGhostApps, ids));
+    }
+    for (const { frame, identity } of placements) {
+      const window = snapshot.windows.find(item => item.id === identity.id);
+      if (!sameWindowIdentity(identity, window)) throw new Error('planned adaptive window identity changed; replan required');
+      if (window.sticky) assertNoConflicts(space, [{ windowId: window.id, app: window.app, reason: 'became sticky' }]);
+      const current = verifiedWindowFrame(window);
+      if (!current) throw new Error(`${describeOccupancyConflicts(workspace.label, space?.uuid,
+        [{ windowId: window.id, app: window.app, reason: 'geometry unverified' }])}; replan required`);
+      const resident = space && window.space === space.index && window.display === display.index;
+      if (finalizing && (!resident || !framesWithinTolerance(current, frame))) {
+        throw new Error(`${describeOccupancyConflicts(workspace.label, space?.uuid,
+          [{ windowId: window.id, app: window.app, reason: 'placement unconfirmed' }])}; replan required`);
+      }
+      const arrival = resident ? [] : [window.display === display.index && (!space || space.display === display.index) ? current : null];
+      const origin = layout.origins?.[window.id];
+      // Compare pending changes and the already applied placement to the same
+      // baseline, including after the last command and before finalization.
+      const frames = adaptivePlacementFrames(arrival.includes(null) ? null : current, frame, display);
+      if (!framesWithinTolerance(origin, frame) && resident) frames.push(current);
+      check(snapshot, space, display, origin, [...arrival, ...frames]);
+    }
+  };
+  return {
+    resolveDisplay: (snapshot, uuid) => layout?.candidate
+      ? displayFor(snapshot, workspace.targetDisplay, uuid) : displayIdentity(snapshot, workspace.targetDisplay),
+    checkChange: (snapshot, space, display, windowId, proposed) =>
+      check(snapshot, space, display, layout?.origins?.[windowId], [proposed]),
+    verifyWorkspace
+  };
 }
 function focusAnchor(snapshot, space) {
   return { uuid: space.uuid, label: space.label, displayUuid: snapshot.displays.find(d => d.index === space.display)?.uuid };
@@ -238,6 +290,11 @@ export async function executePinnedWorkspace(plan,workspaceId,{discover: discove
   let snapshot=complete(await discover());
   const display=displayFor(snapshot,workspace.targetDisplay,uuid);
   const creating=!uuid;
+  const occupancy = adaptiveOccupancyGuard(plan, workspace);
+  if (occupancy) {
+    const space = creating ? null : spaceFor(snapshot, uuid, [workspace.label, workspace.targetSpace?.label || '']);
+    occupancy.verifyWorkspace(snapshot, space, display);
+  }
   if(creating) {
     if(!plan.actions.some(a=>a.type==='ensure_space' && a.workspaceId===workspace.workspaceId) || snapshot.spaces.some(s=>s.label===workspace.label))throw new Error('unplanned Space creation; replan required');
     const before=new Set(snapshot.spaces.map(s=>s.uuid));
@@ -260,7 +317,9 @@ export async function executePinnedWorkspace(plan,workspaceId,{discover: discove
   const resolveSpace = current => spaceFor(current, uuid, [workspace.label, workspace.targetSpace?.label || '']);
   let initialSnapshot = creating ? null : snapshot;
   if(creating || plan.actions.some(a=>a.type==='set_space_layout' && a.workspaceId===workspace.workspaceId)) {
-    const space = resolveSpace(initialSnapshot || complete(await discover()));
+    const current = initialSnapshot || complete(await discover());
+    const space = resolveSpace(current);
+    occupancy?.verifyWorkspace(current, space, displayFor(current, workspace.targetDisplay, uuid));
     const layout = workspace.spaceLayout || 'float';
     initialSnapshot = null;
     await mutate(['-m','space',String(space.index),'--layout',layout],{type:'set_space_layout',workspaceId:workspace.workspaceId,spaceUuid:uuid,layout,reversible:false},s=>s.spaces.find(x=>x.uuid===uuid)?.layout===layout);
@@ -272,6 +331,7 @@ export async function executePinnedWorkspace(plan,workspaceId,{discover: discove
       initialSnapshot = null;
       const operation=action.type==='move_space'?'--display':'--label';
       const currentDisplay=displayFor(current,workspace.targetDisplay,uuid);
+      occupancy?.verifyWorkspace(current, space, currentDisplay);
       const value=operation==='--display'?String(currentDisplay.index):workspace.label;
       await mutate(['-m','space',String(space.index),operation,value],{type:action.type,spaceUuid:uuid,workspaceId:workspace.workspaceId,reversible:false},s=>{
         const live=spaceFor(s,uuid,[workspace.label,space.label]);
@@ -295,6 +355,8 @@ export async function executePinnedWorkspace(plan,workspaceId,{discover: discove
         if(!sameWindowIdentity(expected,current) || !selectorResult(current,{windowId:expected.id,appNames:[expected.app],selector:expected.selector}).matches)throw new Error('planned window identity/precondition changed; replan required');
         const space=spaceFor(snapshot,uuid,[workspace.label,workspace.targetSpace?.label || '']);
         const display=displayFor(snapshot,workspace.targetDisplay,uuid);
+        if (space.display !== display.index) throw new Error('planned target Space changed display; replan required');
+        occupancy?.verifyWorkspace(snapshot, space, display);
         const intent={type:action.type,windowId:expected.id,identity:expected,spaceUuid:uuid,targetDisplayUuid:display.uuid,recoveryCandidate:current,recoverySpaceUuid:snapshot.spaces.find(s=>s.index===current.space)?.uuid,reversible:true};
         if(action.type==='move_window') {
           await mutate(['-m','window',String(expected.id),'--space',String(space.index)],intent,s=>{
@@ -302,7 +364,9 @@ export async function executePinnedWorkspace(plan,workspaceId,{discover: discove
             const target=displayFor(s,workspace.targetDisplay,uuid);
             const live=s.windows.find(w=>w.id===expected.id);
             if (!sameWindowIdentity(expected,live) || destination.display!==target.index) throw new Error('window or target Space changed during move confirmation');
-            return live.space===destination.index && live.display===target.index;
+            if (live.space!==destination.index || live.display!==target.index) return false;
+            occupancy?.checkChange(s, destination, target, expected.id, verifiedWindowFrame(live));
+            return true;
           });
         } else if(action.type==='resize_window') {
           const commands=action.grid?[['--grid',action.grid]]:Object.entries(action.geometry || {}).map(([key,value])=>key==='grid'?['--grid',value]:[key==='move_abs'?'--move':'--resize',`abs:${value.replace(/^abs:/,'')}`]);
@@ -317,12 +381,19 @@ export async function executePinnedWorkspace(plan,workspaceId,{discover: discove
                 throw new Error('planned resize window or Space changed; replan required');
               }
               const focus = snapshot.spaces.filter(candidate => candidate.focused).map(candidate => candidate.uuid).sort().join(',');
-              return { space, display, window, focus, desktop: snapshot.desktop };
+              return { space, display, window, focus, desktop: snapshot.desktop, snapshot };
             };
             const layout=op==='--grid'?{grid:value}:op==='--move'?{move_abs:value}:{resize_abs:value};
             let lastFailure;
+            const checkChange = (before, after, actual = after.window.frame) => {
+              if (!framesWithinTolerance(verifiedWindowFrame(before.window), actual)) {
+                occupancy?.checkChange(after.snapshot, after.space, after.display, before.window.id, actual);
+              }
+            };
+            let commandStart;
             const verify = s => {
               const current = resolve(s);
+              checkChange(commandStart, current, verifiedWindowFrame(current.window));
               const result=geometryMatches(current.window,current.display,layout);
               if(!result.matches) {
                 lastFailure = current;
@@ -343,13 +414,16 @@ export async function executePinnedWorkspace(plan,workspaceId,{discover: discove
             let correctedPosition = false;
             const apply = async before => {
               let {window,space,display} = before;
+              occupancy?.verifyWorkspace(before.snapshot, space, display);
               if (action.adaptive && geometryMatches(window, display, layout).matches) return;
               if (action.adaptive && op === '--resize' && window.frameVerified && window.display === display.index) {
                 const planned = geometryMatches(window, display, action.geometry).expected;
                 const anchor = adaptiveResizeAnchor(window.frame, planned, display);
                 if (anchor) {
+                  checkChange(before, before, geometryMatches(window, display, anchor).expected);
                   await issueGeometry('--move', `abs:${anchor.move_abs}`, window, state => {
                     const current = resolve(state);
+                    checkChange(before, current, verifiedWindowFrame(current.window));
                     const result = geometryMatches(current.window, current.display, anchor);
                     if (!result.matches) throw geometryError(expected, result);
                     return true;
@@ -359,6 +433,8 @@ export async function executePinnedWorkspace(plan,workspaceId,{discover: discove
                   ({window,space,display} = before);
                 }
               }
+              commandStart = before;
+              checkChange(before, before, geometryMatches(window, display, layout).expected);
               lastFailure = null;
               try { await issueGeometry(op,value,window); }
               catch (error) {
@@ -415,6 +491,7 @@ export async function executePinnedWorkspace(plan,workspaceId,{discover: discove
                 await retryResize();
                 correctedPosition=true;
                 const x = Math.round(result.expected.x), y = Math.round(result.expected.y);
+                commandStart = current;
                 const correction = { ...geometryIntent(current.window), positionCorrection: true };
                 if (current.window.axFrameUnavailable && current.window.pid > 1 && moveNativePosition) {
                   await moveNativePosition(current.window, x, y, correction, verify);
@@ -457,15 +534,31 @@ export async function executePinnedWorkspace(plan,workspaceId,{discover: discove
         }
       }
     }
+    if (occupancy) {
+      const after = await discover();
+      const space = resolveSpace(after);
+      occupancy.verifyWorkspace(after, space, occupancy.resolveDisplay(after, uuid), true);
+    }
   } finally {
     if (preparedFocus) await restoreResizeFocus(focusQuery, preparedFocus.target, preparedFocus.returnTo, mutate);
   }
   return createdSpaces;
 }
-export async function executePinnedCleanup(plan,{discover,mutate,prepareCleanup=async()=>{}}) {
+function verifyAdaptiveFinalization(plan, snapshot, createdSpaces) {
+  for (const workspace of plan.workspaces || []) {
+    const occupancy = adaptiveOccupancyGuard(plan, workspace);
+    if (!occupancy) continue;
+    const uuid = workspace.targetSpace?.uuid || createdSpaces[workspace.workspaceId];
+    const space = spaceFor(snapshot, uuid, [workspace.label]);
+    occupancy.verifyWorkspace(snapshot, space, occupancy.resolveDisplay(snapshot, uuid), true);
+  }
+}
+
+export async function executePinnedCleanup(plan,{discover,mutate,prepareCleanup=async()=>{},createdSpaces={}}) {
   for(const action of plan.actions.filter(a=>a.type==='remove_empty_space')) {
     await prepareCleanup();
-    const snapshot=complete(await discover({}));
+    const snapshot=complete(await discover(plan.adaptiveLayouts?.length ? null : {}));
+    verifyAdaptiveFinalization(plan, snapshot, createdSpaces);
     const space=spaceFor(snapshot,action.spaceUuid,[action.label]);
     const display=snapshot.displays.find(d=>d.uuid===action.displayUuid);
     if(!display || space.display!==display.index)throw new Error('cleanup display changed; replan required');
@@ -509,7 +602,8 @@ export async function executePinnedOrder(plan,{discover,mutate,createdSpaces={}}
     let previous=null;
     for(const workspace of workspaces) {
       const uuid=workspace.targetSpace?.uuid || createdSpaces[workspace.workspaceId];
-      const snapshot = complete(await discover({ displayUuid, spaceUuid: uuid }));
+      const snapshot = complete(await discover(plan.adaptiveLayouts?.length ? null : { displayUuid, spaceUuid: uuid }));
+      verifyAdaptiveFinalization(plan, snapshot, createdSpaces);
       const display = displayFor(snapshot, workspace.targetDisplay, uuid);
       const space=spaceFor(snapshot,uuid,[workspace.label]);
       if(space.display!==display.index)throw new Error('order target display changed');

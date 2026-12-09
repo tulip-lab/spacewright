@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { adaptiveArea, observedResizeMinimum, solveAdaptiveLayout } from '../lib/adaptive-layout.mjs';
 import { starterConfig, compileV2, validateV2 } from '../lib/config-v2.mjs';
 import { normalizeSnapshot, buildDesiredState, compareState, buildExecutionPlan, captureWorkspace } from '../lib/state-engine.mjs';
-import { confirmDesktopMutation, executePinnedWorkspace } from '../lib/pinned-executor.mjs';
+import { confirmDesktopMutation, executePinnedCleanup, executePinnedWorkspace } from '../lib/pinned-executor.mjs';
+import { occupancyConflicts } from '../lib/layout-occupancy.mjs';
 
 const lane = (weight, ...roles) => ({ weight, slots: roles.map(role => ({ weight: 1, roles: [role] })) });
 const adaptive = {
@@ -56,12 +57,14 @@ test('absent roles release their lane and optional dimensions are never forced i
 });
 
 test('compact fallback refuses to introduce overlap with an optional window kept on the same Space', () => {
-  const planned = solveAdaptiveLayout(adaptive, screen(970, 600), selected, ['editor'], {}, {
-    editor: { x: 4, y: 35, w: 420, h: 500 },
-    assistant: { x: 430, y: 35, w: 500, h: 500 }
+  const editor = { x: 4, y: 35, w: 382, h: 500 };
+  const assistant = { windowId: 2, app: 'Assistant', frame: { x: 366, y: 35, w: 650, h: 500 } };
+  const planned = solveAdaptiveLayout(adaptive, screen(970, 600), selected, ['editor'], {
+    checkOccupancy: regions => ({ conflicts: occupancyConflicts(null, [assistant], editor, regions.map(region => region.frame)) })
   });
   assert.equal(planned.candidate, null);
-  assert.deepEqual(planned.rejected.at(-1), { id: 'compact', conflicts: ['assistant'] });
+  assert.deepEqual(planned.rejected.at(-1), { id: 'compact', conflicts: [{ windowId: 2, app: 'Assistant', reason: 'increased overlap' }] });
+  assert.deepEqual(occupancyConflicts(null, [assistant], editor, [editor, { ...editor, w: 384 }]), []);
 });
 
 test('observations require a partially effective shrink and cannot confuse position or ignored commands', () => {
@@ -192,14 +195,202 @@ function fixture(display) {
   const raw = { displays: [display], spaces: [{ index: 1, display: 1, uuid: 'S', label: 'coding_solo', type: 'float', 'has-focus': true }],
     windows: [window(1, config.apps[config.workspaces.coding.windows.editor.app].match.appNames[0]),
       window(2, config.apps[config.workspaces.coding.windows.assistant.app].match.appNames[0])] };
-  const make = options => {
+  const make = (options, target = { kind: 'mode', id: 'solo', mode: 'solo' }) => {
     const snapshot = normalizeSnapshot(raw, machine);
-    const desired = buildDesiredState(config, compileV2(config), {kind:'mode', id:'solo', mode:'solo'}, snapshot, options);
+    const desired = buildDesiredState(config, compileV2(config), target, snapshot, options);
     const comparison = compareState(snapshot, desired, machine, options);
     return { snapshot, plan: buildExecutionPlan(snapshot, desired, comparison), comparison };
   };
-  return { raw, config, make };
+  return { raw, config, machine, make };
 }
+
+const workspaceTarget = { kind: 'workspace', id: 'coding', mode: 'solo' };
+const foreignWindow = { id: 31, app: 'Notes', title: 'Private notes', display: 1, space: 1,
+  role: 'AXWindow', subrole: 'AXStandardWindow', 'can-move': true, 'can-resize': true,
+  frame: { x: 600, y: 35, w: 350, h: 500 } };
+
+test('workspace and aggregate adaptive plans protect unmanaged, uncontrollable and unverified occupants', () => {
+  for (const changes of [{}, { 'can-move': false, 'can-resize': false, 'has-ax-reference': false },
+    { frameVerified: false }, { frame: null }, { 'is-visible': false }, { 'is-sticky': true, space: 2 }]) {
+    const { raw, make } = fixture(screen(970, 600));
+    raw.windows.pop();
+    raw.windows.push({ ...foreignWindow, ...changes });
+    for (const target of [undefined, workspaceTarget]) {
+      const { plan } = make({}, target);
+      assert.equal(plan.executable, false, JSON.stringify(changes));
+      assert.equal(plan.adaptiveLayouts[0].candidate, null);
+      assert.equal(plan.adaptiveLayouts[0].rejected[0].conflicts[0].windowId, 31);
+      assert.match(plan.blockers[0].message, /coding_solo.*Notes \(31/);
+      assert.doesNotMatch(JSON.stringify(plan.blockers), /Private notes/);
+      assert.ok(!plan.actions.some(action => action.windowId === 31));
+    }
+  }
+});
+
+test('adaptive placement ignores a verified tooltip and respects Space membership and unknown rosters', () => {
+  const { raw, make } = fixture(screen(970, 600));
+  raw.windows.pop();
+  raw.windows.push({ ...foreignWindow, id: 30, role: 'AXHelpTag', subrole: '', 'can-resize': false,
+    frame: { x: 610, y: 35, w: 100, h: 50 } }, { ...foreignWindow, space: 2 },
+  { id: 32, app: 'Headless root', display: 1, space: 1, 'is-visible': false, 'has-ax-reference': false });
+  const safe = make({}, workspaceTarget).plan;
+  assert.equal(safe.executable, true);
+  assert.deepEqual(safe.adaptiveLayouts[0].obstacles, []);
+  raw.spaces[0].occupancyUnknown = true;
+  const uncertain = make({}, workspaceTarget).plan;
+  assert.equal(uncertain.executable, false);
+  assert.match(uncertain.blockers[0].message, /Space coding_solo.*occupancy unconfirmed/);
+});
+
+test('a sticky window matching an adaptive role remains an obstacle', async () => {
+  const { raw, machine, make } = fixture(screen(970, 600));
+  const assistant = raw.windows.pop();
+  const approved = make({}, workspaceTarget).plan;
+  assert.equal(approved.executable, true);
+  raw.windows.push({ ...assistant, 'is-sticky': true, space: 2, frame: { x: 610, y: 45, w: 200, h: 60 } });
+  const { plan, comparison } = make({}, workspaceTarget);
+  assert.equal(plan.executable, false);
+  const match = comparison.matches.find(item => item.role === 'assistant');
+  assert.deepEqual(match.rejected, [{ windowId: 2, reasons: ['sticky'] }]);
+  assert.equal(plan.adaptiveLayouts[0].rejected[0].conflicts[0].windowId, 2);
+  raw.windows.pop();
+  raw.windows[0]['is-sticky'] = true;
+  await assert.rejects(executePinnedWorkspace(approved, 'coding', {
+    discover: async () => normalizeSnapshot(raw, machine),
+    mutate: () => assert.fail('a sticky selection must be revalidated before writing')
+  }), /Code \(1, became sticky\)/);
+});
+
+test('an adaptive Space move protects residents even without a usable candidate', async () => {
+  const { raw, config, machine, make } = fixture(screen(900, 600));
+  config.workspaces.coding.windows.editor.required = false;
+  raw.displays.push({ ...screen(1200, 800, 900), uuid: 'OTHER', index: 2 });
+  raw.spaces[0].display = 2;
+  const [editor] = raw.windows.splice(0);
+  const approved = make({}, workspaceTarget).plan;
+  assert.equal(approved.executable, true);
+  assert.ok(approved.actions.some(action => action.type === 'move_space'));
+  assert.equal(approved.adaptiveLayouts, undefined);
+  const discover = async () => normalizeSnapshot(raw, machine);
+  raw.windows.push({ ...foreignWindow, display: 2, 'is-minimized': true, frame: { ...foreignWindow.frame, x: 1500 } });
+  await assert.rejects(executePinnedWorkspace(approved, 'coding', {
+    discover, mutate: () => assert.fail('Space move must stop before writing')
+  }), /Notes \(31, would move with the Space\)/);
+
+  raw.windows[0]['is-minimized'] = false;
+  assert.ok(make().plan.blockers.some(item => item.code === 'adaptive_space_move_blocked'));
+  assert.ok(!make().plan.workspaces.some(workspace => workspace.workspaceId === '__sandbox'));
+  raw.windows.push({ ...editor, display: 2, frame: { ...editor.frame, x: 900 } });
+  const skipped = make({}, workspaceTarget).plan;
+  assert.equal(skipped.adaptiveLayouts[0].candidate, null);
+  assert.ok(skipped.warnings.some(item => item.code === 'adaptive_window_retained'));
+  assert.ok(skipped.blockers.some(item => item.code === 'adaptive_space_move_blocked' && item.message.includes('Notes (31')));
+});
+
+test('fallback keeps the optional role and unmanaged occupants outside Sandbox', () => {
+  const { raw, make } = fixture(screen(2304, 1296));
+  raw.windows[0].frame = adaptiveArea(raw.displays[0]);
+  raw.windows.push({ ...foreignWindow, frame: { x: 1600, y: 800, w: 350, h: 400 } });
+  const { plan, comparison } = make();
+  assert.equal(plan.adaptiveLayouts[0].candidate, 'compact');
+  assert.deepEqual(plan.adaptiveLayouts[0].obstacles.map(window => window.windowId), [2, 31]);
+  assert.deepEqual(plan.adaptiveLayouts[0].rejected.map(item => item.conflicts[0].windowId), [31, 31]);
+  assert.deepEqual(comparison.matches.find(match => match.role === 'assistant').retainedWindowIds, [2]);
+  assert.ok(!plan.workspaces.some(workspace => workspace.workspaceId === '__sandbox'));
+});
+
+test('only an earlier explicit move can release a resident before the adaptive workspace', async () => {
+  const { raw, config, machine, make } = fixture(screen(970, 600));
+  raw.windows.pop();
+  raw.windows.push(structuredClone(foreignWindow));
+  raw.spaces.push({ index: 2, display: 1, uuid: 'N', label: 'notes_solo', type: 'float' });
+  config.apps.notes = { name: 'Notes', match: { appNames: ['Notes'] } };
+  config.workspaces.notes = {
+    name: 'Notes', spaceLabel: 'notes', windows: { notes: { app: 'notes', required: true } },
+    variants: { solo: { layout: { type: 'canvas', regions: [{ role: 'notes', grid: '1:1:0:0:1:1' }] } } }
+  };
+  config.modes.solo.displays[0].workspaceOrder = ['coding', 'notes'];
+  assert.equal(make().plan.executable, false);
+  config.modes.solo.displays[0].workspaceOrder.reverse();
+  const { plan } = make();
+  assert.equal(plan.executable, true);
+  assert.ok(plan.actions.some(action => action.type === 'move_window' && action.windowId === 31 && action.workspaceId === 'notes'));
+  const discover = async () => normalizeSnapshot(raw, machine);
+  const mutations = [];
+  const mutate = async (args, intent, verify) => {
+    mutations.push(args[3]);
+    const window = raw.windows.find(window => window.id === intent.windowId);
+    const [a, b] = args[4].slice(4).split(':').map(Number);
+    if (args[3] === '--move') Object.assign(window.frame, { x: a, y: b });
+    else Object.assign(window.frame, { w: a, h: b });
+    assert.ok(await verify(await discover()));
+  };
+  await assert.rejects(executePinnedWorkspace(plan, 'coding', { discover, mutate }), /Notes \(31, new overlap\)/);
+  assert.deepEqual(mutations, []);
+  raw.windows[1].space = 2; // Fresh discovery confirms the earlier move's destination.
+  await executePinnedWorkspace(plan, 'coding', { discover, mutate });
+  assert.deepEqual(mutations, ['--resize', '--move']);
+  assert.equal(make({}, workspaceTarget).comparison.converged, true);
+
+  raw.windows[0].frame = { x: 0, y: 0, w: 500, h: 400 };
+  raw.spaces.pop();
+  raw.windows[1].space = 1;
+  const creating = make().plan;
+  assert.equal(creating.executable, true);
+  assert.ok(creating.actions.some(action => action.type === 'ensure_space' && action.workspaceId === 'notes'));
+  assert.ok(creating.actions.some(action => action.type === 'move_window' && action.windowId === 31 && action.workspaceId === 'notes'));
+});
+
+for (const change of ['ordinary window', 'unknown geometry', 'display geometry']) {
+  for (const timing of ['before execution', 'between resize and move']) {
+    test(`pinned adjustment stops for ${change} ${timing}`, async () => {
+      const { raw, machine, make } = fixture(screen(970, 600));
+      raw.windows.pop();
+      raw.windows[0].frame = { x: 0, y: 38, w: 450, h: 350 };
+      raw.spaces.push({ index: 2, display: 1, uuid: 'B', label: 'sandbox_solo', type: 'float', 'is-visible': false });
+      const { plan } = make();
+      assert.equal(plan.executable, true);
+      const inject = () => {
+        if (change === 'display geometry') raw.displays[0].frame.w -= 20;
+        else raw.windows.push({ ...foreignWindow, frameVerified: change !== 'unknown geometry',
+          frame: { x: 610, y: 45, w: 200, h: 60 } });
+      };
+      if (timing === 'before execution') inject();
+      const discover = async () => normalizeSnapshot(raw, machine);
+      const mutations = [];
+      const mutate = async (args, intent, verify) => {
+        mutations.push(args[3]);
+        assert.equal(args[3], '--resize');
+        const [w, h] = args[4].slice(4).split(':').map(Number);
+        Object.assign(raw.windows[0].frame, { w, h });
+        assert.ok(await verify(await discover()));
+        inject();
+      };
+      const reason = change === 'display geometry' ? /display identity or frame changed/
+        : change === 'ordinary window' ? /Notes \(31, new overlap\)/ : /Notes \(31, geometry unverified\)/;
+      await assert.rejects(executePinnedWorkspace(plan, 'coding', { discover, mutate }), reason);
+      assert.deepEqual(mutations, timing === 'before execution' ? [] : ['--resize']);
+      assert.ok(plan.actions.some(action => action.type === 'remove_empty_space'));
+      await assert.rejects(executePinnedCleanup(plan, { discover, mutate }), /replan required/);
+      assert.deepEqual(mutations, timing === 'before execution' ? [] : ['--resize']);
+    });
+  }
+}
+
+test('cleanup rechecks a confirmed placement before removing any Space', async () => {
+  const { raw, machine, make } = fixture(screen(970, 600));
+  raw.windows.pop();
+  raw.spaces.push({ index: 2, display: 1, uuid: 'B', label: 'sandbox_solo', type: 'float', 'is-visible': false });
+  const { plan } = make();
+  assert.equal(plan.executable, true);
+  raw.windows[0].frame = plan.adaptiveLayouts[0].regions[0].frame;
+  raw.windows.push(foreignWindow);
+  const discover = async () => normalizeSnapshot(raw, machine);
+  await assert.rejects(executePinnedCleanup(plan, { discover, mutate: () => assert.fail('cleanup must stop') }),
+    /Space coding_solo.*Notes \(31, new overlap\)/);
+  raw.windows.pop();
+  assert.equal(make({}, workspaceTarget).comparison.converged, true);
+});
 
 test('adaptive planner retains optional roles outside Sandbox and blocks an unfittable required role', () => {
   const small = fixture(screen(970, 600)).make();

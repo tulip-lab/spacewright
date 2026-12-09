@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {generationDocument} from '../lib/config-store.mjs';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
@@ -173,6 +173,71 @@ else console.log(JSON.stringify(data[entry]));
   }
   assert.equal(task.status, 'completed', JSON.stringify(task));
   assert.equal(typeof task.executions[0].timingsMs.preflight, 'number');
+  assert.equal(existsSync(mutationLog), false);
+});
+
+test('workspace and Auto dry runs agree with Web occupancy and reject a stale confirmation', async context => {
+  const root = await mkdtemp(join(tmpdir(), 'spacewright-occupancy-'));
+  const configRoot = join(root, 'config'), stateRoot = join(root, 'state'), fakeBin = join(root, 'bin');
+  await Promise.all([mkdir(configRoot), mkdir(stateRoot), mkdir(fakeBin)]);
+  const config = starterV3();
+  config.workspaces.coding.configurations.wide.layout = {
+    type: 'adaptive', candidates: [{ id: 'full', direction: 'columns',
+      lanes: [{ weight: 1, slots: [{ weight: 1, roles: ['editor'] }] }] }]
+  };
+  await writeFile(join(configRoot, 'config.v3.json'), JSON.stringify(config));
+  await writeFile(join(stateRoot, 'machine.json'), JSON.stringify({
+    version: 2, hardwareProfile: 'mac_mini', hardwareProfileConfirmed: true,
+    displayBindings: { wide: 'D' }, topologySelections: { 'external:wide': 'single_wide' }
+  }));
+  const desktop = {
+    displays: [{ index: 1, uuid: 'D', frame: { x: 0, y: 0, w: 1200, h: 900 } }],
+    spaces: [{ index: 1, uuid: 'S', display: 1, label: 'coding_wide', type: 'float', 'has-focus': true }],
+    windows: [{ id: 10, app: 'Code', space: 1, display: 1, 'can-move': true, 'can-resize': true,
+      frame: { x: 0, y: 0, w: 400, h: 500 } }]
+  };
+  const dataFile = join(root, 'desktop.json'), mutationLog = join(root, 'mutations');
+  await writeFile(dataFile, JSON.stringify(desktop));
+  await writeFile(join(fakeBin, 'sysctl'), '#!/bin/sh\necho Macmini9,1\n', { mode: 0o755 });
+  await writeFile(join(fakeBin, 'yabai'), `#!${process.execPath}
+const fs = require('node:fs');
+const [, , , action, entry] = process.argv;
+if (action !== 'query') { fs.writeFileSync(${JSON.stringify(mutationLog)}, action); process.exit(9); }
+const data = JSON.parse(fs.readFileSync(${JSON.stringify(dataFile)}, 'utf8'));
+console.log(JSON.stringify(data[entry.slice(2)]));
+`, { mode: 0o755 });
+  const server = await startServer(configRoot, stateRoot, fakeBin);
+  context.after(async () => {
+    server.child.kill('SIGTERM');
+    await new Promise(resolve => server.child.once('exit', resolve));
+    await rm(root, { recursive: true, force: true });
+  });
+  const request = (path, payload) => json(server.url, path, server.token, { method: 'POST', body: JSON.stringify(payload) });
+  const approved = await request('/api/preview', { kind: 'mode', target: 'auto' });
+  assert.equal(approved.body.plan.adaptiveLayouts[0].candidate, 'full');
+  desktop.windows.push({ id: 20, app: 'Notes', title: 'Private title', space: 1, display: 1,
+    'can-move': true, 'can-resize': true, frame: { x: 600, y: 0, w: 400, h: 500 } });
+  await writeFile(dataFile, JSON.stringify(desktop));
+  for (const [payload, args] of [[{ kind: 'mode', target: 'auto' }, ['auto']],
+    [{ kind: 'workspace', target: 'coding' }, ['coding', 'wide']]]) {
+    const web = await request('/api/preview', payload);
+    const result = spawnSync(process.execPath, [join(packageRoot, 'configurator/state-cli.mjs'), 'apply', ...args,
+      '--dry-run', '--json', `--config-root=${configRoot}`, `--state-root=${stateRoot}`],
+    { encoding: 'utf8', env: { ...process.env, PATH: `${fakeBin}:${process.env.PATH}` } });
+    assert.equal(result.status, 1, result.stderr);
+    const { plan } = JSON.parse(result.stdout);
+    assert.equal(web.status, 200);
+    assert.equal(web.body.plan.planId, plan.planId);
+    assert.deepEqual(web.body.plan.adaptiveLayouts, plan.adaptiveLayouts);
+    assert.deepEqual(web.body.plan.blockers, plan.blockers);
+    assert.match(plan.blockers[0].message, /coding_wide.*Notes \(20, new overlap\)/);
+    assert.doesNotMatch(JSON.stringify(plan.blockers), /Private title/);
+  }
+  const stale = await request('/api/execute', { kind: 'mode', target: 'auto', confirmed: true,
+    expectedPlanId: approved.body.plan.planId, expectedConfigDigest: approved.body.plan.configDigest,
+    expectedSnapshotId: approved.body.plan.snapshotId });
+  assert.equal(stale.status, 409);
+  assert.equal(stale.body.code, 'plan_stale');
   assert.equal(existsSync(mutationLog), false);
 });
 
