@@ -1,3 +1,4 @@
+import { adaptiveArea, adaptiveRoles, solveAdaptiveLayout } from './adaptive-layout.mjs';
 import { createHash } from 'node:crypto';
 import { selectorResult, selectRole,executionCensus,isObservationOverlay,isTransientTooltip,workspaceIsActive,finalWindowOwners,isUntitledSupportWindow } from './window-policy.mjs';
 import { executionStepsFor } from './plan-backend.mjs';
@@ -8,7 +9,7 @@ import { cleanupCandidates, hasVerifiedSandboxFrame, sandboxWorkspace, spaceProt
 import { sameWindowIdentity } from './recovery.mjs';
 import { nativeOutlookLayout, optionalAxRecoveryWindows, preparationsFor, unavailableSupportWindows } from './adapter-preparation.mjs';
 import { geometryForSpace, gridFrame } from './grid-geometry.mjs';
-import { currentDisplayBindings } from './config-v3.mjs';
+import { confirmedSetupFor, currentDisplayBindings } from './config-v3.mjs';
 
 export const STATE_FORMAT_VERSION = 1;
 export const PLAN_FORMAT_VERSION = 1;
@@ -161,6 +162,8 @@ export function buildDesiredState(config, runtime, target = {}, snapshot = null,
     const runtimeId = variant.command || `spacewright_${workspaceId}_${resolved.mode}`;
     const configuredWindows = windowsForVariant(config,workspaceId,resolved.mode);
     const runner = variant.runtime?.runner || 'generic_layout';
+    const adaptiveLayout = variant.layout.type === 'adaptive' ? clone(variant.layout) : null;
+    const resizableRoles = adaptiveLayout ? adaptiveRoles(adaptiveLayout) : null;
     const layout = compileLayout(variant.layout);
     const displayRole = placement.get(workspaceId);
     const displayUuid = options.displayBindings?.[displayRole];
@@ -180,6 +183,7 @@ export function buildDesiredState(config, runtime, target = {}, snapshot = null,
       runtimeDisplayRole: variant.runtime?.displayRole || placement.get(workspaceId),
       activation: clone(variant.activation || (runner === 'office_document' ? { type: 'windowPresent', role: configuredWindows.find(w=>w.role==='primary')?.role || configuredWindows.find(w=>w.required)?.role || configuredWindows[0]?.role } : runner==='fixed_adapter'?{type:'anyWindowPresent'}:{ type: 'always' })),
       layout: compiledLayout,
+      ...(adaptiveLayout && { adaptiveLayout }),
       primaryAloneLayout: clone(variant.runtime?.primaryAloneLayout || []),
       windows: configuredWindows.map((window) => {
         const portable = workspace.windows[window.role] || {};
@@ -194,7 +198,8 @@ export function buildDesiredState(config, runtime, target = {}, snapshot = null,
           cardinality: window.cardinality || portable.cardinality || ((runner === 'gtd_support' && window.role === 'dia' || runner === 'office_document' && window.role === 'primary') ? 'many' : 'one'),
           selector: {
             ...clone(window.selector || portable.selector || {movable:true}),
-            ...(compiledLayout.some(item=>item.role===window.role && (item.grid || item.resize_abs))?{resizable:true}:{})
+            ...(compiledLayout.some(item=>item.role===window.role && (item.grid || item.resize_abs)) ? { resizable: true } : {}),
+            ...(resizableRoles?.includes(window.role) ? { movable: true, resizable: true } : {})
           }
         };
       })
@@ -327,6 +332,7 @@ function inferUnlabeledSpace(snapshot, workspace, expectedDisplay, owners, reser
 export function compareState(snapshot, desired, machine = {}, options = {}) {
   const drifts = [];
   const matches = [];
+  const adaptiveLayouts = [];
   const addUnavailableDia = (workspace, role, windows, partiallyAvailable = false) => {
     drifts.push(drift('dia_window_unavailable', desired.target.kind === 'workspace' && !partiallyAvailable ? 'blocker' : 'warning', workspace, {
       role: role.role, windowIds: windows.map(window => window.id),
@@ -477,13 +483,45 @@ export function compareState(snapshot, desired, machine = {}, options = {}) {
       desiredWindow.role, selected.map(window => window.id)
     ]));
     if (nativeOutlook) roleSelections.helper = [nativeOutlook.window.id];
-    const grouped = fitEnabled && expectedDisplay ? fitGroups(workspace.layout, roleSelections, expectedDisplay) : new Map();
+    const observedMinimums = {};
+    if (workspace.adaptiveLayout && expectedDisplay) {
+      for (const { desiredWindow, selected } of assignedRoles) {
+        const observations = options.adaptiveMinimums?.filter(entry => entry.configDigest === desired.configDigest && entry.workspaceId === workspace.workspaceId
+          && entry.role === desiredWindow.role && entry.displayUuid === expectedDisplay.uuid
+          && entry.spaceUuid === targetSpace?.uuid && selected[0]?.space === targetSpace?.index
+          && JSON.stringify(entry.area) === JSON.stringify(adaptiveArea(expectedDisplay))
+          && entry.identity?.processFingerprint && sameWindowIdentity(entry.identity, selected[0]));
+        if (observations?.length) observedMinimums[desiredWindow.role] = Object.fromEntries(['minWidth', 'minHeight']
+          .map(key => [key, Math.max(0, ...observations.map(item => Number.isSafeInteger(item.minimum?.[key]) ? item.minimum[key] : 0))]));
+      }
+    }
+    const adaptation = workspace.adaptiveLayout && fitEnabled && expectedDisplay && assignedRoles.length
+      ? solveAdaptiveLayout(workspace.adaptiveLayout, expectedDisplay, roleSelections,
+        assignedRoles.filter(item => item.desiredWindow.required).map(item => item.desiredWindow.role), observedMinimums,
+        Object.fromEntries(assignedRoles.filter(({ selected }) => selected[0]?.space === targetSpace?.index)
+          .map(({ desiredWindow, selected }) => [desiredWindow.role, selected[0].frameVerified ? selected[0].frame : null])))
+      : null;
+    if (adaptation) adaptiveLayouts.push({ workspaceId: workspace.workspaceId, ...adaptation });
+    const effectiveLayout = adaptation ? adaptation.regions.map(({ role, frame, overlapWith }) => ({
+      role, resize_abs: `${frame.w}:${frame.h}`, move_abs: `${frame.x}:${frame.y}`, overlapWith
+    })) : workspace.layout;
+    const grouped = !workspace.adaptiveLayout && fitEnabled && expectedDisplay ? fitGroups(effectiveLayout, roleSelections, expectedDisplay) : new Map();
     for (const { desiredWindow, selected, match } of assignedRoles) {
       const retainWindow = id => {
         match.retainedWindowIds = [...(match.retainedWindowIds || []), id];
         match.selectedWindowIds = match.selectedWindowIds.filter(windowId => windowId !== id);
         match.selectedWindowId = match.selectedWindowIds[0] ?? null;
       };
+      if (adaptation?.retained.includes(desiredWindow.role)) {
+        const reasons = adaptation.rejected.map(item => item.needed
+          ? `${item.id} needs ${item.needed.w}×${item.needed.h}` : `${item.id} conflicts with retained ${item.conflicts.join(', ')}`);
+        drifts.push(drift('adaptive_window_retained', desiredWindow.required ? 'blocker' : 'warning', workspace, {
+          role: desiredWindow.role, windowIds: selected.map(window => window.id),
+          message: `${workspace.label}: ${desiredWindow.role} has no slot in ${adaptation.candidate || 'a fitting layout'} (${[adaptation.area.w + '×' + adaptation.area.h + ' available', ...reasons].join(', ')})`
+        }));
+        if (!desiredWindow.required) for (const window of selected) retainWindow(window.id);
+        continue;
+      }
       if (workspace.runner === 'primary_helper' && desiredWindow.role === 'primary' && nativeOutlook && !nativeOutlook.matches) {
         for (const window of selected) retainWindow(window.id);
         continue;
@@ -496,7 +534,7 @@ export function compareState(snapshot, desired, machine = {}, options = {}) {
         if (!desiredWindow.required) for (const window of selected) retainWindow(window.id);
         continue;
       }
-      const layout = workspace.layout.find((item) => item.role === desiredWindow.role);
+      const layout = effectiveLayout.find((item) => item.role === desiredWindow.role);
       for (const [index, window] of selected.entries()) {
         let grid = roleGrid({ ...workspace, mode: workspace.mode || desired.target.mode }, desiredWindow.role, selected, index, roleSelections);
         const display = expectedDisplay || geometryForSpace(snapshot.displays.find((display) => display.index === window.display), targetSpace?.uuid);
@@ -573,7 +611,7 @@ export function compareState(snapshot, desired, machine = {}, options = {}) {
     for (let i = 0; i < plannedRegions.length; i++) for (let j = i + 1; j < plannedRegions.length; j++) {
       const a = plannedRegions[i], b = plannedRegions[j];
       const overlap = frameOverlap(a.frame, b.frame);
-      if (overlap && !overlapAllowed(workspace.layout, a.role, b.role)) drifts.push(drift('window_layout_overlap', 'warning', workspace, { roles: [a.role, b.role], windowIds: [a.windowId, b.windowId], overlap }));
+      if (overlap && !overlapAllowed(effectiveLayout, a.role, b.role)) drifts.push(drift('window_layout_overlap', 'warning', workspace, { roles: [a.role, b.role], windowIds: [a.windowId, b.windowId], overlap }));
     }
   }
   for(const workspace of activeWorkspaces.filter(w=>w.runner==='fixed_adapter')) {
@@ -629,7 +667,8 @@ export function compareState(snapshot, desired, machine = {}, options = {}) {
     converged: counts.blocker === 0 && counts.change === 0,
     counts,
     drifts,
-    matches
+    matches,
+    ...(adaptiveLayouts.length && { adaptiveLayouts })
   };
 }
 
@@ -645,7 +684,18 @@ export function buildExecutionPlan(snapshot, desired, comparison, options = {}) 
     if (workspaceDrifts.some((item) => item.code === 'space_on_wrong_display')) actions.push({ type: 'move_space', workspaceId: workspace.workspaceId, label: workspace.label, displayRole: workspace.displayRole });
     for(const item of workspaceDrifts.filter(d=>d.code==='space_layout_mismatch'))actions.push({type:'set_space_layout',workspaceId:workspace.workspaceId,spaceUuid:item.spaceUuid,layout:item.layout});
     for (const item of workspaceDrifts.filter((entry) => entry.code === 'window_on_wrong_space')) actions.push({ type: 'move_window', workspaceId: workspace.workspaceId, role: item.role, windowId: item.windowId, targetLabel: workspace.label });
-    for (const item of workspaceDrifts.filter((entry) => entry.code === 'window_geometry_mismatch')) actions.push({ type: 'resize_window', workspaceId: workspace.workspaceId, role: item.role, windowId: item.windowId, focusRetry: 'hidden_space_once', ...(item.expectedGeometry.move_abs || item.expectedGeometry.resize_abs ? {geometry:{...(item.grid?{grid:item.grid}:{}),...(item.expectedGeometry.move_abs?{move_abs:item.expectedGeometry.move_abs}:{}),...(item.expectedGeometry.resize_abs?{resize_abs:item.expectedGeometry.resize_abs}:{})}} : {grid:item.grid}) });
+    for (const item of workspaceDrifts.filter(entry => entry.code === 'window_geometry_mismatch')) {
+      const { move_abs, resize_abs } = item.expectedGeometry;
+      const action = { type: 'resize_window', workspaceId: workspace.workspaceId, role: item.role,
+        windowId: item.windowId, focusRetry: 'hidden_space_once' };
+      if (workspace.adaptiveLayout) {
+        // Resize before moving so a large window is not moved against a screen edge.
+        Object.assign(action, { adaptive: true, focusBeforeResize: true, geometry: { resize_abs, move_abs } });
+      } else if (move_abs || resize_abs) {
+        action.geometry = { ...(item.grid && { grid: item.grid }), ...(move_abs && { move_abs }), ...(resize_abs && { resize_abs }) };
+      } else action.grid = item.grid;
+      actions.push(action);
+    }
   }
   for (const item of comparison.drifts.filter((entry) => entry.code === 'empty_space_cleanup_required')) actions.push({ type: 'remove_empty_space', spaceUuid: item.spaceUuid, displayUuid:item.displayUuid, spaceIndex: item.spaceIndex, display: item.display, label: item.label, scope:desired.target.kind==='workspace'?'workspace':'mode' });
   if (desired.target.kind !== 'workspace' && (actions.some((action) => ['ensure_space', 'recover_space_label', 'move_space'].includes(action.type)) || comparison.drifts.some((item) => item.code === 'space_order_mismatch'))) actions.push({ type: 'order_spaces', mode: desired.target.mode,
@@ -717,6 +767,7 @@ export function buildExecutionPlan(snapshot, desired, comparison, options = {}) 
     scope: desired.target.kind === 'workspace' ? 'workspace' : 'mode',
     preconditions, preconditionDigest: digest(preconditions), selectedWindows,
     fixedPostprocessors,
+    ...(comparison.adaptiveLayouts && { adaptiveLayouts: comparison.adaptiveLayouts }),
     nonoccupyingGhostApps:desired.nonoccupyingGhostApps || [],
     preparations,
     ...(optionalAxRecovery ? { optionalAxRecovery } : {}),
@@ -761,7 +812,7 @@ export function layoutIssues(comparison) {
     } else if (drift.code === 'window_layout_fallback') {
       issue = { workspaceId: drift.workspaceId, kind: 'fallback', role: drift.role,
         message: `${location}: ${drift.role} uses its fallback region` };
-    } else if (['window_group_does_not_fit', 'window_region_too_small', 'outlook_layout_held', 'untitled_support_window_retained', 'sandbox_geometry_retained', 'dia_window_unavailable'].includes(drift.code)) {
+    } else if (['adaptive_window_retained', 'window_group_does_not_fit', 'window_region_too_small', 'outlook_layout_held', 'untitled_support_window_retained', 'sandbox_geometry_retained', 'dia_window_unavailable'].includes(drift.code)) {
       issue = { workspaceId: drift.workspaceId, kind: 'skipped', role: drift.role, message: drift.message };
     } else if (['optional_windows_unavailable', 'outlook_window_unavailable', 'window_match_ambiguous'].includes(drift.code)) {
       issue = { workspaceId: drift.workspaceId, kind: 'skipped', role: drift.role,
@@ -793,7 +844,23 @@ function captureGrid(windowFrame, displayFrame) {
   return `12:12:${x}:${y}:${w}:${h}`;
 }
 
-export function captureWorkspace(snapshot, options = {}) {
+function captureAdaptivePolicy(config, label, mode, snapshot, machine) {
+  const setup = config?.version === 3 && config.hardwareProfiles?.[machine?.hardwareProfile]?.setups
+    ? config.hardwareProfiles[machine.hardwareProfile].setups[confirmedSetupFor(snapshot, machine)] : null;
+  const placed = setup && new Set(setup.lanes.flatMap(lane => lane.workspaceOrder));
+  const policies = Object.entries(config?.workspaces || {}).flatMap(([workspaceId, workspace]) => {
+    if (placed && !placed.has(workspaceId)) return [];
+    const active = setup && (setup.workspaceConfigurations[workspaceId] || workspace.defaultConfiguration);
+    const configurations = config.version === 3 ? Object.entries(workspace.configurations || {})
+      : Object.entries(workspace.variants || {}).filter(([id]) => id === mode);
+    return configurations.flatMap(([configurationId, variant]) => (!active || active === configurationId) && variant.layout?.type === 'adaptive'
+      && (variant.spaceLabel || `${workspace.spaceLabel}_${configurationId}`) === label
+      ? [{ workspaceId, configurationId, layout: clone(variant.layout) }] : []);
+  });
+  return policies.length === 1 ? policies[0] : null;
+}
+
+export function captureWorkspace(snapshot, options = {}, config = null, machine = null) {
   if(snapshot.unavailable || snapshot.completeness && snapshot.completeness !== 'complete') throw Object.assign(new Error('capture requires complete read-only discovery'),{code:'capture_incomplete'});
   const mode = options.mode || 'wide';
   if (!MODES.has(mode)) throw new Error(`invalid capture mode “${mode}”; expected solo, wide, or tall`);
@@ -805,6 +872,9 @@ export function captureWorkspace(snapshot, options = {}) {
   if (!space) throw new Error('no Space selected; focus a Space or pass a valid Space UUID/index');
   const display = snapshot.displays.find((item) => item.index === space.display);
   if (!display) throw new Error(`display ${space.display} for the selected Space is unavailable`);
+  const policy = captureAdaptivePolicy(config, space.label, mode, snapshot, machine);
+  const target = geometryForSpace(display, space.uuid);
+  const captureFrame = target.gridGeometry ? adaptiveArea(target) : target.frame;
   const capturedWindows = snapshot.windows.filter(window => window.space === space.index && !isObservationOverlay(window) && !isTransientTooltip(window));
   if(capturedWindows.some(window => window.sticky || window.nativeFullscreen || window.minimized || !window.hasAxReference || !window.visible || !window.movable || !window.resizable || !window.frameVerified)) throw Object.assign(new Error('capture requires visible, movable, resizable windows with verified AX frames; restore unsupported windows or reduce the capture scope'),{code:'capture_unsupported'});
   if (!capturedWindows.length) throw new Error('the selected Space has no visible non-sticky windows to capture');
@@ -820,7 +890,7 @@ export function captureWorkspace(snapshot, options = {}) {
     const role = index === 0 ? 'primary' : `window_${index + 1}`;
     apps[appId] ||= { name: window.app, match: { appNames: [window.app] } };
     windows[role] = { app: appId, required: index === 0, selector: { movable: true, ...(window.role ? { role: window.role } : {}), ...(window.subrole ? { subrole: window.subrole } : {}) } };
-    regions.push({ role, grid: captureGrid(window.frame, display.frame) });
+    regions.push({ role, grid: captureGrid(window.frame, captureFrame) });
   }
   const matching = [];
   for(const [index, [role, portable]] of Object.entries(windows).entries()) {
@@ -858,7 +928,11 @@ export function captureWorkspace(snapshot, options = {}) {
     capturedFrom: { snapshotId: snapshot.snapshotId, spaceUuid: space.uuid, displayUuid: display.uuid, mode },
     draft: { workspaceId, workspace, apps },
     matching,
-    warnings: matching.filter(item=>item.selector.title_include || item.selector.title_exclude).map(item=>`${item.role}: generated title conditions depend on document titles; review before saving`)
+    ...(policy && { adaptivePolicy: policy }),
+    warnings: [
+      ...(policy ? [`The captured canvas is a separate draft. The adaptive policy for ${policy.workspaceId} was preserved.`] : []),
+      ...matching.filter(item=>item.selector.title_include || item.selector.title_exclude).map(item=>`${item.role}: generated title conditions depend on document titles; review before saving`)
+    ]
   };
 }
 

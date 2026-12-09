@@ -1,3 +1,4 @@
+import { adaptiveRoles, validateAdaptiveRoles } from './adaptive-layout.mjs';
 import { readFileSync } from 'node:fs';
 import { compileV2, validateJsonSchema, validateV2 } from './config-v2.mjs';
 
@@ -333,14 +334,24 @@ function configurationWindows(workspace, configuration) {
 
 function layoutRoles(layout, roles = []) {
   if (!layout) return roles;
+  if (layout.type === 'adaptive') return [...roles, ...adaptiveRoles(layout)];
   if (layout.role) roles.push(layout.role);
   for (const child of layout.children || []) layoutRoles(child, roles);
   for (const region of layout.regions || []) if (region.role) roles.push(region.role);
   return roles;
 }
 
-function resolveLayoutMinimums(layout, apps) {
+function resolveLayoutMinimums(layout, apps, nested = false) {
   const resolved = clone(layout);
+  if (resolved.type === 'adaptive') {
+    if (nested) throw new Error('adaptive layout must be the complete workspace layout');
+    for (const [role, { minimumFrom, ...override }] of Object.entries(resolved.minimums || {})) {
+      const minimum = minimumFrom ? apps[minimumFrom]?.minimumWindowSize : {};
+      if (!minimum) throw new Error(`adaptive role “${role}” references an app without minimumWindowSize: ${minimumFrom}`);
+      resolved.minimums[role] = { ...minimum, ...override };
+    }
+    return resolved;
+  }
   for (const region of resolved.regions || []) {
     if (!region.fit?.minimumFrom) continue;
     const { minimumFrom, ...fit } = region.fit;
@@ -348,7 +359,7 @@ function resolveLayoutMinimums(layout, apps) {
     if (!minimum) throw new Error(`layout role “${region.role}” references an app without minimumWindowSize: ${minimumFrom}`);
     region.fit = { ...clone(minimum), ...fit };
   }
-  if (resolved.children) resolved.children = resolved.children.map(child => resolveLayoutMinimums(child, apps));
+  if (resolved.children) resolved.children = resolved.children.map(child => resolveLayoutMinimums(child, apps, true));
   return resolved;
 }
 
@@ -500,6 +511,10 @@ export function validateV3(config) {
       catch (error) { errors.push(`${configurationPath}: ${error.message}`); }
       const roles = layoutRoles(configuration.layout);
       const configured = configurationWindows(workspace, configuration);
+      if (configuration.layout?.type === 'adaptive') {
+        validateAdaptiveRoles(configuration.layout, configured, configurationPath, errors);
+        if (configuration.runtime?.runner && configuration.runtime.runner !== 'generic_layout') errors.push(`${configurationPath}: adaptive layout requires generic_layout`);
+      }
       const native = new Set(configuration.nativeWindowRoles || []);
       for (const role of native) {
         const window = configured.find(item => item.role === role);

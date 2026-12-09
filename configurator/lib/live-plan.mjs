@@ -30,11 +30,12 @@ export function resolvePlanContext(portableConfig, { machine, hardware, snapshot
 }
 
 export async function planDesktop({ config, runtime, target, snapshot, machine, stateRoot, signal,
-  contextSnapshot, sandboxWindowIds, sandboxGeometryRetained, displayProfile, displayPrepared, attemptedOptionalWindows, allowOptionalAxRecovery }) {
-  const options = { contextSnapshot, sandboxWindowIds, displayBindings: currentDisplayBindings(snapshot, machine),
-    displayKinds: machine.displayKinds };
-  let desired = buildDesiredState(config, runtime, target, snapshot, options);
+  contextSnapshot, sandboxWindowIds, sandboxGeometryRetained, displayProfile, displayPrepared, attemptedOptionalWindows, allowOptionalAxRecovery, adaptiveMinimums = [] }) {
   const layout = await readVerifiedLayout(stateRoot);
+  const activeMinimums = [...adaptiveMinimums, ...(layout.adaptiveMinimums || [])];
+  const options = { contextSnapshot, sandboxWindowIds, displayBindings: currentDisplayBindings(snapshot, machine),
+    displayKinds: machine.displayKinds, adaptiveMinimums: activeMinimums };
+  let desired = buildDesiredState(config, runtime, target, snapshot, options);
   const spaceLabelHints = await readSpaceLabelHints(stateRoot, desired, snapshot, undefined, layout);
   if (Object.keys(spaceLabelHints).length) {
     desired = buildDesiredState(config, runtime, target, snapshot, { ...options, spaceLabelHints });
@@ -57,8 +58,9 @@ export async function planDesktop({ config, runtime, target, snapshot, machine, 
     ...(snapshot.desktop && { desktopIssue: desktopStateError(snapshot.desktop) }) };
   const savedReceipts = layout.sandbox?.configDigest === desired.configDigest ? layout.sandbox.receipts : [];
   const comparison = compareState(snapshot, desired, machine, {
-    ...planning, spaceLabelHints, sandboxGeometryRetained: [...(sandboxGeometryRetained || []), ...savedReceipts]
+    ...planning, spaceLabelHints, adaptiveMinimums: activeMinimums,
+    sandboxGeometryRetained: [...(sandboxGeometryRetained || []), ...savedReceipts]
   });
   const plan = buildExecutionPlan(snapshot, desired, comparison, planning);
-  return { desired, comparison, plan };
+  return { desired, comparison, plan, activeMinimums };
 }

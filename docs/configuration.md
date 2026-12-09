@@ -144,6 +144,67 @@ so changing this value does not disturb floating control windows.
 
 ## Version 2 Contract
 
+### Adaptive workspace layouts
+
+Set the workspace layout type to `adaptive` in v2 or v3. Display roles and
+setup confirmations still determine the destination. The adaptive planner
+uses its current usable rectangle and the destination Space's padding and
+gap to calculate placements.
+
+```json
+{
+  "type": "adaptive",
+  "minimums": {
+    "primary": { "minWidth": 760, "minHeight": 340 },
+    "helper": { "minWidth": 560, "minHeight": 300 }
+  },
+  "candidates": [
+    {
+      "id": "side_by_side",
+      "direction": "columns",
+      "lanes": [
+        { "weight": 3, "slots": [{ "weight": 1, "roles": ["primary"] }] },
+        { "weight": 2, "slots": [{ "weight": 1, "roles": ["helper"] }] }
+      ]
+    },
+    {
+      "id": "stacked",
+      "direction": "rows",
+      "lanes": [
+        { "weight": 1, "slots": [{ "weight": 1, "roles": ["primary"] }] },
+        { "weight": 1, "slots": [{ "weight": 1, "roles": ["helper"] }] }
+      ]
+    },
+    {
+      "id": "primary_only",
+      "direction": "columns",
+      "lanes": [{ "weight": 1, "slots": [{ "weight": 1, "roles": ["primary"] }] }]
+    }
+  ]
+}
+```
+
+- Candidates are tried in order. Each lane divides along the declared axis.
+  Slots within a lane divide along the other axis. Multiple roles in a slot
+  intentionally share the same bounds.
+- All candidates must include every required role. A candidate may leave
+  optional windows where they are. An omitted window already on the target
+  Space is checked for newly introduced overlap with planned windows.
+- Empty lanes and slots release their space. Weights divide the available
+  length subject to minimums. V3 also accepts `minimumFrom` on a role in
+  `minimums` to inherit an app's configured minimum size.
+- Adaptive layouts use the shared planner and work with the `generic_layout`
+  runner. Existing split and canvas layouts retain their semantics.
+- CLI dry runs and the Web preview show the candidate, rejected alternatives,
+  retained roles and resolved frames. Capture creates a separate canvas draft
+  and reports the source adaptive policy when it can identify the active
+  workspace. The existing policy stays in the portable configuration.
+
+When an unpinned apply observes a repeatable, partially effective resize, it
+can use the existing reconciliation budget to replan once on the same desktop.
+Verified observations are local to the configuration, window instance, target
+Space, display and usable area. Digest-pinned requests retain the reviewed plan.
+
 The JSON Schema is the structural contract. Runtime validation adds semantic
 checks: references must resolve, Space label prefixes must be unique, required
 window roles must occur in each layout, a workspace may occur only once in a

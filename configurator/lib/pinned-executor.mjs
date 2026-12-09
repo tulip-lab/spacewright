@@ -3,6 +3,7 @@ import { hasVerifiedSandboxFrame, spaceProtectsCleanup, windowOccupiesSpace } fr
 import { selectorResult,assertWindowCensus,WINDOWS_CHANGED } from './window-policy.mjs';
 import { geometryMatches } from './state-engine.mjs';
 import { geometryForSpace } from './grid-geometry.mjs';
+import { adaptiveArea, observedResizeMinimum } from './adaptive-layout.mjs';
 
 export async function confirmPendingMutation(verify, discover, {poll, check, delay=ms=>new Promise(resolve=>setTimeout(resolve,ms))}) {
   for(let attempt=0;attempt<5;attempt++) {
@@ -174,7 +175,7 @@ async function resizeWithFocusRetry({ before, resolve, apply, query, discover, m
   }
 }
 
-export async function executePinnedWorkspace(plan,workspaceId,{discover: discoverState,discoverFocus,mutate,moveNativePosition,retryResize,retainSandboxGeometry,createdSpaces={},registerCreated=async()=>{}}) {
+export async function executePinnedWorkspace(plan,workspaceId,{discover: discoverState,discoverFocus,mutate,moveNativePosition,retryResize,retainSandboxGeometry,recordAdaptiveMinimum,createdSpaces={},registerCreated=async()=>{}}) {
   const byId=plan.workspaces.filter(w=>w.workspaceId===workspaceId);
   const matches=byId.length?byId:plan.workspaces.filter(w=>w.runtimeId===workspaceId);
   if(matches.length!==1)throw new Error('workspace outside fixed plan or runtime id is ambiguous');
@@ -266,21 +267,47 @@ export async function executePinnedWorkspace(plan,workspaceId,{discover: discove
               return { space, display, window };
             };
             const layout=op==='--grid'?{grid:value}:op==='--move'?{move_abs:value}:{resize_abs:value};
+            let previousFailure, repeatedFailure = false;
             const verify = s => {
               const { window: live, display } = resolve(s);
               const result=geometryMatches(live,display,layout);
-              if(!result.matches)throw geometryError(expected, result);
+              if(!result.matches) {
+                const observed = result.comparable && !live.axFrameUnavailable && live.visible
+                  ? JSON.stringify(result.actual) : null;
+                repeatedFailure = Boolean(observed && observed === previousFailure);
+                previousFailure = observed;
+                throw geometryError(expected, result);
+              }
               return true;
             };
             const geometryIntent = window => ({
               ...intent, recoveryCandidate:window, recoverySpaceUuid:uuid, geometry:action.grid || action.geometry
             });
-            const issueGeometry = (operation, argument, window) =>
-              mutate(['-m','window',String(expected.id),operation,argument], geometryIntent(window), verify);
+            const issueGeometry = (operation, argument, window) => {
+              if (action.adaptive && operation === '--move' && window.axFrameUnavailable && window.pid > 1 && moveNativePosition) {
+                const [x, y] = argument.slice(4).split(':').map(Number);
+                return moveNativePosition(window, x, y, geometryIntent(window), verify);
+              }
+              return mutate(['-m','window',String(expected.id),operation,argument], geometryIntent(window), verify);
+            };
             let correctedPosition = false;
-            const apply = async ({window,space}) => {
+            const apply = async ({window,space,display}) => {
+              if (action.adaptive && geometryMatches(window, display, layout).matches) return;
               try { await issueGeometry(op,value,window); }
               catch (error) {
+                if (action.adaptive && op === '--resize' && recordAdaptiveMinimum && repeatedFailure
+                  && error.code === 'SPACEWRIGHT_GEOMETRY_PENDING' && expected.processFingerprint && space.visible) {
+                  const current = resolve(await discover());
+                  const result = geometryMatches(current.window, current.display, layout);
+                  const minimum = result.comparable && current.window.visible && !current.window.axFrameUnavailable
+                    && current.window.display === current.display.index && JSON.stringify(result.actual) === previousFailure
+                    ? observedResizeMinimum(window.frame, result.actual, result.expected) : null;
+                  if (minimum) {
+                    await recordAdaptiveMinimum({ workspaceId: workspace.workspaceId, role: action.role, identity: expected,
+                      displayUuid: display.uuid, spaceUuid: uuid, area: adaptiveArea(display), minimum });
+                    throw Object.assign(error, { code: 'SPACEWRIGHT_ADAPTIVE_MINIMUM' });
+                  }
+                }
                 if (op!=='--grid' || !error.positionOnly || !space.visible || !retryResize || correctedPosition) throw error;
                 const current=resolve(await discover());
                 const result=geometryMatches(current.window,current.display,layout);

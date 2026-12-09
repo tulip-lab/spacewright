@@ -35,18 +35,23 @@ async function fixture(config = starterConfig()) {
   const mock = `#!${process.execPath}
 const fs = require('fs');
 const data = JSON.parse(fs.readFileSync(process.env.MOCK_DATA,'utf8'));
+function save() {
+ const pending=process.env.MOCK_DATA+'.'+process.pid;
+ fs.writeFileSync(pending,JSON.stringify(data));
+ fs.renameSync(pending,process.env.MOCK_DATA);
+}
 const args = process.argv.slice(2); const kind=args[1]; const command=args[3];
 if(args[0]==='--restart-service') {
  fs.appendFileSync(process.env.MOCK_LOG,JSON.stringify(args)+'\\n');
  data.restartCount=(data.restartCount || 0)+1;data.spaces.forEach(s=>s.label='');
  if(!data.axRecoveryIneffective)for(const w of data.windows)Object.assign(w,{'has-ax-reference':true,'can-move':true,'can-resize':true,role:'AXWindow',title:'Recovered'});
- fs.writeFileSync(process.env.MOCK_DATA,JSON.stringify(data));process.exit(0);
+ save();process.exit(0);
 }
 if(kind==='config') {
  const name=args[2]==='--space'?args[4]:args[2],key=args[2]==='--space'?args[3]+':'+name:name;
  data.settings ||= {};const value=data.settings[key] || (name==='external_bar'?'off:0:0':'4');
  const replacement=args[2]==='--space'?args[5]:args[3];
- if(replacement!=null){data.settings[key]=replacement;fs.writeFileSync(process.env.MOCK_DATA,JSON.stringify(data));}else console.log(value);
+ if(replacement!=null){data.settings[key]=replacement;save();}else console.log(value);
  process.exit(0);
 }
 function removeSpace(index) {
@@ -58,14 +63,14 @@ if(kind==='query') {
  if (key==='windows' && !args[3] && data.preflightBlip) {
   data.windowQueries=(data.windowQueries || 0)+1;
   if (data.windowQueries===2) result=[...result, data.preflightBlip];
-  fs.writeFileSync(process.env.MOCK_DATA,JSON.stringify(data));
+  save();
  }
  if(key==='spaces' && !args[3] && data.pendingFocus) {
   if(data.pendingFocus.polls-- === 0) {
    data.spaces.forEach(s=>s['has-focus']=s.index===data.pendingFocus.index);
    delete data.pendingFocus;
   }
-  fs.writeFileSync(process.env.MOCK_DATA,JSON.stringify(data));
+  save();
  }
  if(key==='spaces' && !args[3] && data.pendingRemoval) {
   if(data.pendingRemoval.polls-- === 0) {
@@ -73,7 +78,7 @@ if(kind==='query') {
    result=data.spaces;
    delete data.pendingRemoval;
   }
-  fs.writeFileSync(process.env.MOCK_DATA,JSON.stringify(data));
+  save();
  }
  if(key==='spaces' && args[3]==='--space') result=args[4] ? data.spaces.find(s=>s.index===Number(args[4])) : data.spaces.find(s=>s['has-focus']);
  if(key==='windows' && args[3]==='--window') result=data.windows.find(w=>w.id===Number(args[4]));
@@ -89,7 +94,7 @@ if(!data.ineffective && data.ineffectiveWindowId!==w.id && (!data.resizeNeedsFoc
  if(command==='--grid' && data.ineffectiveGridId!==w.id) {const [rows,cols,x,y,width,height]=args[4].split(':').map(Number); const f=data.displays.find(d=>d.index===w.display).frame; w.frame={x:f.x+f.w*x/cols,y:f.y+f.h*y/rows,w:f.w*width/cols,h:f.h*height/rows};}
  if(command==='--grid' && data.lateWindows) {data.windows.push(...data.lateWindows);delete data.lateWindows;}
  if(command==='--move') {const p=args[4].split(':').slice(1).map(Number);w.frame.x=p[0];w.frame.y=p[1];}
- if(command==='--resize') {const p=args[4].split(':').slice(1).map(Number);w.frame.w=p[0];w.frame.h=p[1];}
+ if(command==='--resize') {const p=args[4].split(':').slice(1).map(Number);w.frame.w=Math.max(p[0],data.minimumWidths?.[w.id]||0);w.frame.h=p[1];}
  if(command==='--toggle' && args[4]==='native-fullscreen') w['is-native-fullscreen']=false;
  }
 }
@@ -113,7 +118,7 @@ if(kind==='space' && command==='--move') {
  const old=new Map(data.spaces.map(s=>[s.uuid,s.index])),space=data.spaces.find(s=>s.index===Number(args[2]));data.spaces=data.spaces.filter(s=>s!==space);data.spaces.splice(Number(args[4])-1,0,space);
  const indexes=new Map(data.spaces.map((s,i)=>[old.get(s.uuid),i+1]));data.windows.forEach(w=>w.space=indexes.get(w.space));data.spaces.forEach(s=>s.index=indexes.get(s.index));
 }
-fs.writeFileSync(process.env.MOCK_DATA,JSON.stringify(data));
+save();
 `;
   await writeFile(join(fakeBin,'yabai'), mock, {mode:0o755});
   await writeFile(join(fakeBin,'open'), `#!${process.execPath}
@@ -1106,4 +1111,56 @@ test('reconciliation validates late empty-Space cleanup against its own plan',as
     assert.ok(journal.effects.some(effect=>effect.type==='remove_empty_space' && effect.spaceUuid==='S' && effect.status==='verified_success'));
     assert.equal(journal.verification.converged,true);
   } finally {await f.close();}
+});
+
+test('adaptive apply observes a partial resize, replans once, and reuses the verified minimum', async t => {
+  const config = starterConfig();
+  config.modes.solo.displays = [{ role: 'primary', workspaceOrder: ['coding'] }];
+  const editor = { weight: 1, slots: [{ weight: 1, roles: ['editor'] }] };
+  const assistant = { weight: 1, slots: [{ weight: 1, roles: ['assistant'] }] };
+  config.workspaces.coding.variants.solo.layout = { type: 'adaptive',
+    candidates: [{ id: 'columns', direction: 'columns', lanes: [editor, assistant] }] };
+  const f = await fixture(config);
+  t.after(f.close);
+  await f.setData(data => {
+    data.spaces[0]['has-focus'] = true;
+    data.spaces[0]['is-visible'] = true;
+    data.windows[0].pid = process.pid;
+    data.windows[0].frame.w = 1000;
+    data.windows[0].frame.h = 450;
+    data.windows.push({ ...data.windows[0], id: 20,
+      app: config.apps[config.workspaces.coding.windows.assistant.app].match.appNames[0] });
+    data.minimumWidths = { 10: 750 };
+  });
+  const plan = JSON.parse((await f.cli(['apply', 'solo', '--dry-run', '--json'])).stdout);
+  assert.equal(plan.plan.adaptiveLayouts[0].regions[0].frame.w, 600);
+  const run = JSON.parse((await f.cli(['apply', 'solo', '--json'])).stdout);
+  assert.equal(run.status, 'completed');
+  const journal = JSON.parse(await readFile(run.journal, 'utf8'));
+  assert.deepEqual(journal.steps.filter(step => step.reason === 'observed_window_minimum').map(step => step.status), ['completed']);
+  assert.equal(journal.reconciliationPlan.adaptiveLayouts[0].regions[0].frame.w, 750);
+  const commands = await f.commands();
+  assert.equal(commands.filter(args => args[2] === '10' && args[3] === '--resize').length, 1);
+  const again = JSON.parse((await f.cli(['apply', 'solo', '--json'])).stdout);
+  assert.equal(again.noop, true);
+  assert.deepEqual(await f.commands(), commands);
+
+  // A display geometry change expires the observation. A digest-pinned
+  // preview then retains its reviewed commands even if the resize is clamped.
+  await f.setData(data => {
+    data.displays[0].frame.w = 1100;
+    data.windows[0].frame.w = 1000;
+    data.windows[0].frame.h = 450;
+  });
+  const preview = JSON.parse((await f.cli(['apply', 'solo', '--dry-run', '--json'])).stdout);
+  assert.equal(preview.plan.adaptiveLayouts[0].regions[0].frame.w, 550);
+  let result;
+  await assert.rejects(f.cli(['apply', 'solo', '--json', `--expected-plan-id=${preview.plan.planId}`]), error => {
+    result = JSON.parse(error.stdout);
+    return true;
+  });
+  const pinned = JSON.parse(await readFile(result.journal, 'utf8'));
+  assert.equal(result.status, 'failed');
+  assert.ok(!pinned.steps.some(step => step.type === 'reconciliation'));
+  assert.ok(!pinned.operations.some(operation => operation.type === 'adaptive_minimum'));
 });

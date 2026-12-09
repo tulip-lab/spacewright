@@ -628,7 +628,7 @@ async function api(request, response, url) {
     const payload = await body(request); const machine = await readMachine(); const snapshot = await discoverState(machine);
     if (snapshot.completeness !== 'complete') return json(response, 503, { error: snapshot.message });
     try {
-      const capture=captureWorkspace(snapshot,payload), captureId=randomBytes(16).toString('hex');
+      const capture=captureWorkspace(snapshot,payload,await readOperationalConfig(),machine), captureId=randomBytes(16).toString('hex');
       for(const [id,value] of captures)if(Date.now()-value.createdAt>300000)captures.delete(id);
       while(captures.size>=20)captures.delete(captures.keys().next().value);
       captures.set(captureId,{capture,snapshot,machine,createdAt:Date.now()});

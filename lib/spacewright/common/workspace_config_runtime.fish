@@ -227,6 +227,11 @@ function __workspace_run_configured_generic_layout --description "Run a declarat
         return 0
     end
 
+    if printf "%s\n" "$plan" | jq -e '.adaptive_layout == true' >/dev/null
+        echo "[WARN] $workspace_id requires the shared adaptive execution plan" >&2
+        return 1
+    end
+
     set -l roles
     set -l window_ids
     set -l selected_ids
