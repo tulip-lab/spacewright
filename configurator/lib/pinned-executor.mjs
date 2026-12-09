@@ -3,7 +3,7 @@ import { hasVerifiedSandboxFrame, spaceProtectsCleanup, windowOccupiesSpace } fr
 import { selectorResult,assertWindowCensus,WINDOWS_CHANGED } from './window-policy.mjs';
 import { geometryMatches } from './state-engine.mjs';
 import { geometryForSpace } from './grid-geometry.mjs';
-import { adaptiveArea, observedResizeMinimum } from './adaptive-layout.mjs';
+import { adaptiveArea, adaptiveResizeAnchor, observedResizeMinimum } from './adaptive-layout.mjs';
 
 export async function confirmPendingMutation(verify, discover, {poll, check, delay=ms=>new Promise(resolve=>setTimeout(resolve,ms))}) {
   for(let attempt=0;attempt<5;attempt++) {
@@ -283,16 +283,30 @@ export async function executePinnedWorkspace(plan,workspaceId,{discover: discove
             const geometryIntent = window => ({
               ...intent, recoveryCandidate:window, recoverySpaceUuid:uuid, geometry:action.grid || action.geometry
             });
-            const issueGeometry = (operation, argument, window) => {
+            const issueGeometry = (operation, argument, window, confirm = verify) => {
               if (action.adaptive && operation === '--move' && window.axFrameUnavailable && window.pid > 1 && moveNativePosition) {
                 const [x, y] = argument.slice(4).split(':').map(Number);
-                return moveNativePosition(window, x, y, geometryIntent(window), verify);
+                return moveNativePosition(window, x, y, geometryIntent(window), confirm);
               }
-              return mutate(['-m','window',String(expected.id),operation,argument], geometryIntent(window), verify);
+              return mutate(['-m','window',String(expected.id),operation,argument], geometryIntent(window), confirm);
             };
             let correctedPosition = false;
             const apply = async ({window,space,display}) => {
               if (action.adaptive && geometryMatches(window, display, layout).matches) return;
+              if (action.adaptive && op === '--resize' && window.frameVerified && window.display === display.index) {
+                const planned = geometryMatches(window, display, action.geometry).expected;
+                const anchor = adaptiveResizeAnchor(window.frame, planned, display);
+                if (anchor) {
+                  await issueGeometry('--move', `abs:${anchor.move_abs}`, window, state => {
+                    const current = resolve(state);
+                    const result = geometryMatches(current.window, current.display, anchor);
+                    if (!result.matches) throw geometryError(expected, result);
+                    return true;
+                  });
+                  // Measure size limits from the state after the position change.
+                  ({window,space,display} = resolve(await discover()));
+                }
+              }
               try { await issueGeometry(op,value,window); }
               catch (error) {
                 if (action.adaptive && op === '--resize' && recordAdaptiveMinimum && repeatedFailure

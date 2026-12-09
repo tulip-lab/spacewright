@@ -64,6 +64,15 @@ export function adaptiveArea(display) {
 
 export const ADAPTIVE_MINIMUM_EXIT = 78;
 
+export function adaptiveResizeAnchor(current, planned, display) {
+  // Moving inward before expanding avoids an OS clamp at the old right or
+  // bottom edge. Contractions can still run before an outward move.
+  const bounds = display.frame;
+  const x = current.x + planned.w > bounds.x + bounds.w + 2 && planned.x < current.x ? planned.x : current.x;
+  const y = current.y + planned.h > bounds.y + bounds.h + 2 && planned.y < current.y ? planned.y : current.y;
+  return x !== current.x || y !== current.y ? { move_abs: `${Math.round(x)}:${Math.round(y)}` } : null;
+}
+
 export function observedResizeMinimum(before, actual, requested) {
   // A changed dimension must confirm that the resize took effect. An
   // unchanged frame could mean that the command was ignored entirely.
