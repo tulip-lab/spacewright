@@ -233,6 +233,7 @@ function workspace_config_plan --description "Print a read-only configured works
                 space_layout: .workspaces[$target].space_layout,
                 windows: [.workspaces[$target].windows[] as $window | $window + {app_names: .apps[$window.app_key].names}],
                 layout: .layouts[.workspaces[$target].layout_ref],
+                adaptive_layout: (.workspaces[$target].adaptive_layout // false),
                 primary_alone_layout: (.workspaces[$target].primary_alone_layout_ref as $ref | if $ref then .layouts[$ref] else null end),
                 runner_options: (.workspaces[$target].runner_options // {}),
                 activation: (.workspaces[$target].activation // {type: "always"}),

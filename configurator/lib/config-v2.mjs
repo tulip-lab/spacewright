@@ -1,3 +1,4 @@
+import { adaptiveRoles, validateAdaptiveRoles } from './adaptive-layout.mjs';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 
@@ -367,7 +368,13 @@ export function validateV2(config) {
       rejectUnknown(variant, new Set(['layout', 'command', 'spaceLabel', 'activation', 'runtime']), `${path}.variants.${mode}`, errors);
       if (!MODES.includes(mode)) errors.push(`${path}.variants.${mode} is not a supported mode`);
       const usedRoles = new Set();
-      validateLayout(variant.layout, `${path}.variants.${mode}.layout`, roles, errors, usedRoles);
+      if (variant.layout?.type === 'adaptive') {
+        if (!errors.length) {
+          validateAdaptiveRoles(variant.layout, configuredWindows(config, workspaceId, mode), `${path}.variants.${mode}.layout`, errors);
+          if (variant.runtime?.runner && variant.runtime.runner !== 'generic_layout') errors.push(`${path}.variants.${mode}: adaptive layout requires generic_layout`);
+          for (const role of adaptiveRoles(variant.layout)) usedRoles.add(role);
+        }
+      } else validateLayout(variant.layout, `${path}.variants.${mode}.layout`, roles, errors, usedRoles);
       if (variant.activation?.type === 'windowPresent' && !roles.has(variant.activation.role)) errors.push(`${path}.variants.${mode}.activation.role references unknown window role "${variant.activation.role}"`);
       for (const [role, window] of Object.entries(workspace.windows || {})) {
         if (window.required && !usedRoles.has(role)) errors.push(`${path}.variants.${mode}.layout omits required window role "${role}"`);
@@ -475,7 +482,7 @@ export function compileLayout(node, rect = { x: 0, y: 0, w: 120, h: 120 }, actio
     actions.push({ role: node.role, grid: `120:120:${rect.x}:${rect.y}:${rect.w}:${rect.h}` });
     return actions;
   }
-  if (node.type === 'empty') return actions;
+  if (node.type === 'empty' || node.type === 'adaptive') return actions;
   if (node.type === 'canvas') return node.regions.map((region) => ({ ...region }));
   const total = node.weights.reduce((sum, weight) => sum + weight, 0);
   let cursor = node.direction === 'columns' ? rect.x : rect.y;
@@ -634,6 +641,7 @@ export function compileV2(config) {
           activation: structuredClone(variant.activation || { type: 'always' }),
           windows: configuredWindows(config, workspaceId, mode),
           layout_ref: runtimeId,
+          ...(variant.layout.type === 'adaptive' && { adaptive_layout: true }),
           ...(variant.runtime?.primaryAloneLayout ? { primary_alone_layout_ref: `${runtimeId}__primary_alone` } : {}),
           ...(variant.runtime?.cleanup ? { cleanup: variant.runtime.cleanup } : {}),
           ui: { workspace_id: workspaceId, name: workspace.name, mode, display_role: display.role }

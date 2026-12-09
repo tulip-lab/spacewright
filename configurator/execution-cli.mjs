@@ -11,6 +11,7 @@ import { executePinnedWorkspace, executePinnedCleanup, executePinnedOrder, execu
 import { durableJson, journalMutation, operationRoot } from './lib/operation-journal.mjs';
 import { readJson } from './lib/execution-coordinator.mjs';
 import { consumeBudget } from './lib/execution-budget.mjs';
+import { ADAPTIVE_MINIMUM_EXIT } from './lib/adaptive-layout.mjs';
 import { preparationCommand,preparationDepartureCommand,verifyPreparation,axReferenceError,AX_UNAVAILABLE_EXIT } from './lib/adapter-preparation.mjs';
 const [action, executable, ...args] = process.argv.slice(2);
 const stateRoot = process.env.SPACEWRIGHT_STATE_ROOT;
@@ -95,6 +96,12 @@ try {
     };
     const dependencies={discover,discoverFocus,mutate,moveNativePosition,prepareCleanup,retryResize:()=>consumeBudget(stateRoot,'commandRetry'),
       retainSandboxGeometry,createdSpaces,registerCreated:spaces=>durableJson(createdFile,spaces)};
+    if (envelope.allowAdaptiveReplan) dependencies.recordAdaptiveMinimum = async receipt => {
+      await assertExecutionAllowed(stateRoot);
+      await checkDesktop();
+      await durableJson(join(operationRoot(stateRoot, operationRunId), `adaptive-minimum-${receipt.identity.id}.json`),
+        { type: 'adaptive_minimum', ...receipt });
+    };
     if(action==='prepare-operation') {
       let preparation=envelope.plan.preparations[Number(executable)];
       if(!preparation)throw new Error('adapter preparation outside plan');
@@ -212,4 +219,4 @@ try {
       || s.non_empty_title && !current.title || s.title_include && !String(current.title || '').includes(s.title_include)
       || s.title_exclude && String(current.title || '').includes(s.title_exclude) || s.role && current.role !== s.role || s.subrole && current.subrole !== s.subrole) throw new Error(`planned window ${executable} precondition changed; replan required`);
   } else throw new Error('unknown execution coordination action');
-} catch (error) { process.stderr.write(`SpaceWright: ${error.message}\n`); process.exitCode = error.code === 'SPACEWRIGHT_AX_UNAVAILABLE' ? AX_UNAVAILABLE_EXIT : error.code === WINDOWS_CHANGED ? WINDOWS_CHANGED_EXIT : error.code === 'SPACEWRIGHT_CANCELLED' ? 130 : error.code === 'SPACEWRIGHT_TIMEOUT' ? 124 : 1; }
+} catch (error) { process.stderr.write(`SpaceWright: ${error.message}\n`); process.exitCode = error.code === 'SPACEWRIGHT_ADAPTIVE_MINIMUM' ? ADAPTIVE_MINIMUM_EXIT : error.code === 'SPACEWRIGHT_AX_UNAVAILABLE' ? AX_UNAVAILABLE_EXIT : error.code === WINDOWS_CHANGED ? WINDOWS_CHANGED_EXIT : error.code === 'SPACEWRIGHT_CANCELLED' ? 130 : error.code === 'SPACEWRIGHT_TIMEOUT' ? 124 : 1; }
