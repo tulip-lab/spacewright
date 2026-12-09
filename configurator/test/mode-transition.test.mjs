@@ -104,6 +104,33 @@ test('an immediately completed child cannot outrun exit observation', async () =
   }
 });
 
+test('JSON mode keeps the verification marker out of stdout and propagates verification failures', async t => {
+  const { root, stateRoot, fakeFish } = await fixture();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const env = { ...process.env, SPACEWRIGHT_BANNER_DISABLE: '1', SPACEWRIGHT_TRANSITION_FISH: fakeFish };
+  const jsonArgs = [...args(stateRoot, 'wide'), '--json'];
+  await writeFile(fakeFish, `#!/bin/sh
+printf '%s\\n' '{"status":"completed","runId":"layout-run","verification":{"converged":true}}'
+printf '%s\\n' '[WARN] example warning' >&2
+if [ "$FAKE_UNVERIFIED" != 1 ]; then printf '%s\\n' SPACEWRIGHT_VERIFIED; fi
+`);
+  const { stdout, stderr } = await execFileAsync(process.execPath, jsonArgs, { env });
+  const result = JSON.parse(stdout);
+  assert.equal(result.status, 'completed');
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.runId, 'layout-run');
+  assert.ok(result.transitionRunId);
+  assert.equal(result.verification.converged, true);
+  assert.match(stderr, /example warning/);
+  await assert.rejects(execFileAsync(process.execPath, jsonArgs, { env: { ...env, FAKE_UNVERIFIED: '1' } }), error => {
+    assert.equal(error.code, 1);
+    const failure = JSON.parse(error.stdout);
+    assert.equal(failure.status, 'failed');
+    assert.match(failure.reason.message, /without a verification marker/);
+    return true;
+  });
+});
+
 test('transition history retains warning, skipped-app, and failure diagnostics', async () => {
   const root = await mkdtemp(join(tmpdir(), 'spacewright-mode-history-'));
   const stateRoot = join(root, 'state');

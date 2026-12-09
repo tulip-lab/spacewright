@@ -163,6 +163,8 @@ Live shortcuts record setup preflight failures in `spacewright transition-histor
 and surface the latest attempt in `spacewright mode-status`. Add
 `--dry-run --json` to read the same failure from `reason.code` and
 `reason.message` without writing history.
+For a live `mode` or `workspace` run, `--json` returns one result on
+standard output. Warnings and error messages go to standard error.
 
 The shortcut, direct `spacewright apply auto`, and Web Configurator's
 **Current display setup** preview use the same setup and recovery policy. The

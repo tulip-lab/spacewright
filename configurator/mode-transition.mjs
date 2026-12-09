@@ -161,6 +161,7 @@ export async function runTransition({
   targetKey = `mode:${mode}`,
   targetLabel,
   hardwareContext,
+  json = false,
 } = {}) {
   if (!VALID_MODES.has(mode)) throw new Error(`invalid mode: ${mode}`);
   await mkdir(stateRoot, { recursive: true, mode: 0o700 });
@@ -297,7 +298,10 @@ export async function runTransition({
       env: { ...process.env, ...lock.lease.env, SPACEWRIGHT_CONFIG_ROOT: configRoot, SPACEWRIGHT_STATE_ROOT: stateRoot,
         SPACEWRIGHT_TRANSITION_PACKAGE_ROOT: packageRoot, SPACEWRIGHT_TRANSITION_RUN_ID: runId, SPACEWRIGHT_SOURCE_SPACE_LABEL: transitionSourceLabel },
       onChild: async (value) => { child = value; await lock.lease.trackChild(value); },
-      onOutput: (channel, value) => { process[channel].write(value); for (const line of value.split('\n')) inspectOutput(line, channel); }
+      onOutput: (channel, value) => {
+        if (!json || channel === 'stderr') process[channel].write(value);
+        for (const line of value.split('\n')) inspectOutput(line, channel);
+      }
     });
     if (exitCode.error) throw exitCode.error;
     const verified = exitCode.stdout.split('\n').includes('SPACEWRIGHT_VERIFIED');
@@ -305,7 +309,8 @@ export async function runTransition({
     try { result = JSON.parse(exitCode.stdout.split('\n').filter(line => line !== 'SPACEWRIGHT_VERIFIED').join('\n')); }
     catch {} // Older executors can supply only the verified marker.
     let status = 'failed';
-    let message = `Transition failed${exitCode.code === null ? ` (${exitCode.signal})` : ` with status ${exitCode.code}`}`;
+    let message = exitCode.code === 0 ? 'Transition finished without a verification marker'
+      : `Transition failed${exitCode.code === null ? ` (${exitCode.signal})` : ` with status ${exitCode.code}`}`;
     const failure = result?.error || diagnostics.errors.at(-1)?.replace(/^\[ERROR\]\s*/, '');
     if (exitCode.code !== 0 && failure) message = failure.slice(0, 240);
     if (requestedReason === 'replaced') { status = 'replaced'; message = 'A newer mode request took over'; }
@@ -330,14 +335,15 @@ export async function runTransition({
 
     const finishedAt = new Date().toISOString();
     await updateState({ status, phase: message, layoutIssues, layoutOutcome: result?.layoutOutcome, execution, reason, finishedAt, durationMs: Math.max(0, new Date(finishedAt).getTime() - now) });
-    return { status, runId, mode, exitCode: exitCode.code };
+    return { status, runId, mode, exitCode: exitCode.code, result, reason };
   } catch (error) {
     rememberDiagnostic(diagnostics.errors, error.message);
     const finishedAt = new Date().toISOString();
     const status = requestedReason || (error.code === 'SPACEWRIGHT_TIMEOUT' ? 'timed_out' : error.code === 'SPACEWRIGHT_CANCELLED' ? 'cancelled' : 'failed');
     try { await updateState({ status, phase: status === 'timed_out' ? `Stopped after ${Math.ceil(timeoutMs / 1000)} seconds` : `Transition stopped: ${error.message}`, finishedAt, durationMs: Math.max(0, new Date(finishedAt).getTime() - now) }); }
     catch (writeError) { process.stderr.write(`terminal status write failed: ${writeError.message}; run=${runId} status=${status}\n`); }
-    if (status !== 'failed') return { status, runId, mode, exitCode: status === 'timed_out' ? 124 : 130 };
+    if (status !== 'failed') return { status, runId, mode, exitCode: status === 'timed_out' ? 124 : 130,
+      reason: { code: error.code || status, message: error.message } };
     throw error;
   } finally {
     clearInterval(cancelPoll);
@@ -375,6 +381,16 @@ export async function transitionStatus(stateRoot) {
 async function main() {
   const [action = 'help', firstTarget, secondTarget] = process.argv.slice(2);
   const option = (name, fallback) => process.argv.find((arg) => arg.startsWith(`--${name}=`))?.slice(name.length + 3) || fallback;
+  const json = process.argv.includes('--json');
+  const report = ({ status, runId, mode, exitCode, result, reason }) => {
+    const code = ['completed', 'duplicate'].includes(status) ? 0 : exitCode || 1;
+    if (json) {
+      process.stdout.write(`${JSON.stringify({
+        ...result, mode, transitionRunId: runId, status, exitCode: code, ...(reason && { reason })
+      })}\n`);
+    }
+    if (code) process.exitCode = code;
+  };
   const packageRoot = option('package-root', fileURLToPath(new URL('..', import.meta.url)));
   const configRoot = option('config-root', process.env.SPACEWRIGHT_CONFIG_ROOT);
   const stateRoot = option('state-root', process.env.SPACEWRIGHT_STATE_ROOT);
@@ -394,10 +410,10 @@ async function main() {
 
   if (action === 'run') {
     const mode = firstTarget;
-    const result = await runTransition({ mode, packageRoot, configRoot, stateRoot,
+    const result = await runTransition({ mode, packageRoot, configRoot, stateRoot, json,
       ...(currentSetup ? { command: `"$SPACEWRIGHT_TRANSITION_PACKAGE_ROOT/bin/spacewright" apply ${mode} ${expected} --verified-marker --json`,
         targetKey: `setup:${setupIdentity}`, hardwareContext } : {}) });
-    if (!['completed', 'duplicate'].includes(result.status)) process.exitCode = result.exitCode || 1;
+    report(result);
   } else if (action === 'workspace') {
     const workspace = firstTarget;
     const mode = secondTarget;
@@ -414,8 +430,9 @@ async function main() {
       workspace,
       targetKey: `workspace:${workspace}:${setupIdentity || mode}`,
       targetLabel,
+      json,
     });
-    if (!['completed', 'duplicate'].includes(result.status)) process.exitCode = result.exitCode || 1;
+    report(result);
   } else if (action === 'cancel') {
     const result = await cancelTransition(stateRoot);
     process.stdout.write(`${JSON.stringify(result)}\n`);
@@ -430,5 +447,11 @@ async function main() {
 }
 
 if (process.argv[1] && basename(process.argv[1]) === basename(fileURLToPath(import.meta.url))) {
-  main().catch((error) => { process.stderr.write(`spacewright mode: ${error.message}\n`); process.exitCode = 1; });
+  main().catch(error => {
+    if (['run', 'workspace'].includes(process.argv[2]) && process.argv.includes('--json')) {
+      process.stdout.write(`${JSON.stringify({ status: 'failed', exitCode: 1, error: error.message, errorCode: error.code })}\n`);
+    }
+    process.stderr.write(`spacewright mode: ${error.message}\n`);
+    process.exitCode = 1;
+  });
 }

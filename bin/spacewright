@@ -165,6 +165,8 @@ switch "$command_name"
         set -l mode $argv[1]
         set -l transition_args --mode-transition
         set -l controller_args
+        set -l output_args
+        contains -- --json $argv[2..-1]; and set output_args --json
         if test "$mode" = auto
             set -l setup_state (__spacewright_shortcut_setup mode:auto $argv[2..-1])
             or begin
@@ -188,7 +190,7 @@ switch "$command_name"
             exit $status
         end
         command node "$package_root/configurator/mode-transition.mjs" run "$mode" \
-            $controller_args \
+            $controller_args $output_args \
             "--package-root=$package_root" \
             "--config-root=$SPACEWRIGHT_CONFIG_ROOT" \
             "--state-root=$SPACEWRIGHT_STATE_ROOT"
@@ -236,8 +238,10 @@ switch "$command_name"
             echo "spacewright: no configured variant for $workspace_id $mode" >&2
             exit 1
         end
+        set -l output_args
+        contains -- --json $preview_options; and set output_args --json
         command node "$package_root/configurator/mode-transition.mjs" workspace "$workspace_id" "$mode" \
-            $controller_args \
+            $controller_args $output_args \
             "--label=$workspace_label · $mode" \
             "--package-root=$package_root" \
             "--config-root=$SPACEWRIGHT_CONFIG_ROOT" \

@@ -307,11 +307,11 @@ for (const setupId of ['single_wide', 'single_tall', 'wide_tall', 'wide_sidecar'
           data.windows.push(...aiApps.map((app, index) => ({ ...editor, id: 20 + index, app })));
         }
       });
-      const parse = output => JSON.parse(output.stdout.replace(/\nSPACEWRIGHT_VERIFIED\n$/, ''));
+      const parse = output => JSON.parse(output.stdout);
       const preview = parse(await f.cli(['mode', 'auto', '--dry-run', '--json']));
       assert.equal(preview.plan.executable, true);
       assert.deepEqual(await f.commands(), []);
-      const applied = parse(await f.cli(['mode', 'auto']));
+      const applied = parse(await f.cli(['mode', 'auto', '--json']));
       assert.equal(applied.verification.converged, true);
       const journal = JSON.parse(await readFile(applied.journal, 'utf8'));
       assert.deepEqual(applied.timingsMs, journal.timingsMs);
@@ -337,7 +337,7 @@ for (const setupId of ['single_wide', 'single_tall', 'wide_tall', 'wide_sidecar'
         });
       }
       const previousCommands = await f.commands();
-      const repeated = parse(await f.cli(['mode', 'auto']));
+      const repeated = parse(await f.cli(['mode', 'auto', '--json']));
       assert.equal(repeated.noop, true);
       assert.deepEqual(Object.keys(repeated.timingsMs), ['preflight']);
       assert.deepEqual(await f.commands(), previousCommands);
