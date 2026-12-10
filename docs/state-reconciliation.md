@@ -121,6 +121,33 @@ restoring labels. This path restores Space labels only. A mismatched desktop
 stops restoration, and the reported `--resume=RUN_ID` command retries label
 restoration after the desktop matches the checkpoint again.
 
+Auto retries a timed-out read during setup, layout or verification, including
+grid metadata and the final display and Space census. If a layout command
+times out before acknowledgement, Auto checks the current configuration,
+display and Space identities, and window assignment. One reconciliation pass
+applies the actions still needed in the new snapshot.
+
+Opt in to one guarded restart with
+`spacewright mode auto --recover-unresponsive-yabai` or
+`spacewright apply auto --recover-unresponsive-yabai`. A dry run stays
+read-only. Successful verification and `spacewright repair-yabai --save-checkpoint`
+save a checkpoint for the exact native display layout. Before restart, the
+macOS display and Space rosters must match the checkpoint, and all observed
+Spaces must be ordinary desktops. A separate, bounded yabai Space query must
+also verify the current labels, display indexes and float layout before the
+automatic restart. If yabai cannot answer that query, Auto stops. The manual
+`repair-yabai --unresponsive` procedure remains available for an unresponsive
+service. The current configuration and confirmed setup must also match.
+This path restores Space labels and reloads yabairc.
+Auto keeps its verified operation records and can use a newer checkpoint
+from the last complete in-run observation. Space metadata changes since
+that observation require a fresh verification.
+
+The restart intent becomes pending at command release. If the launcher
+proves it never released the command, the intent returns to saved. An
+unknown outcome keeps the recovery pending for explicit resume.
+
+
 In guarded recovery, a saved window disappearing after restart no longer blocks
 metadata restoration. Recovery records its ID, app and observation time in
 `disappearedWindows`, retaining the original saved identity to detect ID reuse.

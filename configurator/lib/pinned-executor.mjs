@@ -6,7 +6,7 @@ import { geometryForSpace } from './grid-geometry.mjs';
 import { adaptiveArea, adaptivePlacementFrames, adaptiveResizeAnchor, clippedResizeAxes, observedResizeMinimum } from './adaptive-layout.mjs';
 import { describeOccupancyConflicts, framesWithinTolerance, layoutOccupants, occupancyConflicts, spaceRelocationConflicts, verifiedWindowFrame } from './layout-occupancy.mjs';
 import { adaptiveWindowIdentity } from './adaptive-observations.mjs';
-import { desktopStateError } from './discovery.mjs';
+import { desktopStateError, discoveryFailure } from './discovery.mjs';
 
 export async function confirmPendingMutation(verify, discover, {poll, check, delay=ms=>new Promise(resolve=>setTimeout(resolve,ms))}) {
   for(let attempt=0;attempt<5;attempt++) {
@@ -21,6 +21,7 @@ export async function confirmPendingMutation(verify, discover, {poll, check, del
 
 export function confirmDesktopMutation(verify, discover, options) {
   return confirmPendingMutation(async snapshot => {
+    if (snapshot.completeness !== 'complete' && snapshot.queryTimeouts?.length) throw discoveryFailure(snapshot);
     if (snapshot.completeness === 'complete') {
       const result = await verify(complete(snapshot));
       if (result) return result;
@@ -32,9 +33,7 @@ export function confirmDesktopMutation(verify, discover, options) {
 }
 
 function complete(snapshot) {
-  if(snapshot.completeness!=='complete')throw Object.assign(
-    new Error(snapshot.message || 'incomplete discovery; no mutation permitted'), { code: 'SPACEWRIGHT_DISCOVERY_INCOMPLETE' }
-  );
+  if (snapshot.completeness !== 'complete') throw discoveryFailure(snapshot);
   const age=Date.now()-new Date(snapshot.capturedAt).getTime();
   if(!Number.isFinite(age) || age<0 || age>15000)throw new Error('discovery expired; replan required');
   return snapshot;

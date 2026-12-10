@@ -5,8 +5,8 @@ import { readFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { acquireExecution, runBounded, sleep, verifyLease, processIdentity,assertExecutionAllowed } from './lib/execution-coordinator.mjs';
-import { desktopStateError, discoverFocusState, discoverState, readDesktopStatus, waitForDesktopReady } from './lib/discovery.mjs';
+import { YABAI_MUTATION_TIMEOUT_EXIT, acquireExecution, runBounded, sleep, verifyLease, processIdentity,assertExecutionAllowed } from './lib/execution-coordinator.mjs';
+import { YABAI_QUERY_TIMEOUT_EXIT, desktopStateError, discoverFocusState, discoverState, readDesktopStatus, waitForDesktopReady } from './lib/discovery.mjs';
 import { executePinnedWorkspace, executePinnedCleanup, executePinnedOrder, executePinnedFocus, confirmDesktopMutation, confirmPendingMutation } from './lib/pinned-executor.mjs';
 import { durableJson, journalMutation, operationRoot } from './lib/operation-journal.mjs';
 import { readJson } from './lib/execution-coordinator.mjs';
@@ -71,7 +71,19 @@ try {
         : () => discover({});
       await checkDesktop();
       const result=await journalMutation({stateRoot,runId:operationRunId,intent:{...intent,arguments:arguments_,attempted:true},
-        run:()=>runBounded(backend,arguments_,{deadline:Math.min(deadline,Date.now()+3000),signal:abort.signal,onChild:lease.trackChild}),
+        run: async () => {
+          try {
+            return await runBounded(backend, arguments_, {
+              deadline: Math.min(deadline, Date.now() + 3000), signal: abort.signal, onChild: lease.trackChild
+            });
+          } catch (error) {
+            if (backend === 'yabai' && error.code === 'SPACEWRIGHT_TIMEOUT' && !abort.signal.aborted && Date.now() < deadline) {
+              throw Object.assign(new Error(`yabai did not acknowledge ${intent.type} before its command deadline`, { cause: error }),
+                { code: 'SPACEWRIGHT_YABAI_MUTATION_TIMEOUT' });
+            }
+            throw error;
+          }
+        },
         verify:()=>confirmDesktopMutation(snapshot=>{
           if (snapshot.desktop) {
             const issue=desktopStateError(snapshot.desktop, envelope.desktop?.displayLayout);
@@ -231,4 +243,4 @@ try {
       || s.non_empty_title && !current.title || s.title_include && !String(current.title || '').includes(s.title_include)
       || s.title_exclude && String(current.title || '').includes(s.title_exclude) || s.role && current.role !== s.role || s.subrole && current.subrole !== s.subrole) throw new Error(`planned window ${executable} precondition changed; replan required`);
   } else throw new Error('unknown execution coordination action');
-} catch (error) { process.stderr.write(`SpaceWright: ${error.message}\n`); process.exitCode = error.code === 'SPACEWRIGHT_ADAPTIVE_MINIMUM' ? ADAPTIVE_MINIMUM_EXIT : error.code === 'SPACEWRIGHT_AX_UNAVAILABLE' ? AX_UNAVAILABLE_EXIT : error.code === WINDOWS_CHANGED ? WINDOWS_CHANGED_EXIT : error.code === 'SPACEWRIGHT_CANCELLED' ? 130 : error.code === 'SPACEWRIGHT_TIMEOUT' ? 124 : 1; }
+} catch (error) { process.stderr.write(`SpaceWright: ${error.message}\n`); process.exitCode = error.code === 'SPACEWRIGHT_ADAPTIVE_MINIMUM' ? ADAPTIVE_MINIMUM_EXIT : error.code === 'SPACEWRIGHT_AX_UNAVAILABLE' ? AX_UNAVAILABLE_EXIT : error.code === 'SPACEWRIGHT_YABAI_MUTATION_TIMEOUT' ? YABAI_MUTATION_TIMEOUT_EXIT : error.code === 'SPACEWRIGHT_YABAI_QUERY_TIMEOUT' ? YABAI_QUERY_TIMEOUT_EXIT : error.code === WINDOWS_CHANGED ? WINDOWS_CHANGED_EXIT : error.code === 'SPACEWRIGHT_CANCELLED' ? 130 : error.code === 'SPACEWRIGHT_TIMEOUT' ? 124 : 1; }

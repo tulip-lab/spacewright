@@ -49,8 +49,9 @@ async function processOwnerKind(pid) {
   } catch { return false; }
 }
 
-function modeCommand(mode) {
-  return `"$SPACEWRIGHT_TRANSITION_PACKAGE_ROOT/bin/spacewright" apply ${mode} --mode-transition --verified-marker --json`;
+function modeCommand(mode, recoverUnresponsive) {
+  const options = recoverUnresponsive ? '--recover-unresponsive-yabai' : '--mode-transition';
+  return `"$SPACEWRIGHT_TRANSITION_PACKAGE_ROOT/bin/spacewright" apply ${mode} ${options} --verified-marker --json`;
 }
 
 function workspaceCommand(workspace, mode, expected = '') {
@@ -153,7 +154,8 @@ export async function runTransition({
   stateRoot,
   timeoutMs = configuredTimeoutMs(),
   fishExecutable = process.env.SPACEWRIGHT_TRANSITION_FISH || 'fish',
-  command = modeCommand(mode),
+  recoverUnresponsive = false,
+  command = modeCommand(mode, recoverUnresponsive),
   bannerExecutable,
   sourceSpaceLabel,
   scope = 'mode',
@@ -163,7 +165,9 @@ export async function runTransition({
   hardwareContext,
   json = false,
 } = {}) {
-  if (!VALID_MODES.has(mode)) throw new Error(`invalid mode: ${mode}`);
+  if (!VALID_MODES.has(mode) && !(mode === 'auto' && scope === 'mode' && recoverUnresponsive)) {
+    throw new Error(`invalid mode: ${mode}`);
+  }
   await mkdir(stateRoot, { recursive: true, mode: 0o700 });
 
   const resolvedTargetLabel = targetLabel || `${mode[0].toUpperCase()}${mode.slice(1)}`;
@@ -410,8 +414,12 @@ async function main() {
 
   if (action === 'run') {
     const mode = firstTarget;
-    const result = await runTransition({ mode, packageRoot, configRoot, stateRoot, json,
-      ...(currentSetup ? { command: `"$SPACEWRIGHT_TRANSITION_PACKAGE_ROOT/bin/spacewright" apply ${mode} ${expected} --verified-marker --json`,
+    const recoverUnresponsive = process.argv.includes('--recover-unresponsive-yabai');
+    if (recoverUnresponsive !== (mode === 'auto') || (recoverUnresponsive && currentSetup)) {
+      throw new Error('unresponsive yabai recovery requires Auto and explicit opt-in');
+    }
+    const result = await runTransition({ mode, packageRoot, configRoot, stateRoot, json, recoverUnresponsive,
+      ...(recoverUnresponsive ? { sourceSpaceLabel: '' } : currentSetup ? { command: `"$SPACEWRIGHT_TRANSITION_PACKAGE_ROOT/bin/spacewright" apply ${mode} ${expected} --verified-marker --json`,
         targetKey: `setup:${setupIdentity}`, hardwareContext } : {}) });
     report(result);
   } else if (action === 'workspace') {

@@ -167,6 +167,30 @@ switch "$command_name"
         set -l controller_args
         set -l output_args
         contains -- --json $argv[2..-1]; and set output_args --json
+        if string match -q -- '--recover-unresponsive-yabai=*' $argv[2..-1]
+            echo 'spacewright: use --recover-unresponsive-yabai without a value' >&2
+            exit 2
+        end
+        if contains -- --recover-unresponsive-yabai $argv[2..-1]
+            if test "$mode" != auto
+                echo 'spacewright: --recover-unresponsive-yabai requires mode auto' >&2
+                exit 2
+            end
+            for option in $argv[2..-1]
+                if not contains -- "$option" --recover-unresponsive-yabai --dry-run --json
+                    echo "spacewright: unsupported Auto recovery option $option" >&2
+                    exit 2
+                end
+            end
+            if not contains -- --dry-run $argv[2..-1]
+                command node "$package_root/configurator/mode-transition.mjs" run auto --recover-unresponsive-yabai $output_args \
+                    "--package-root=$package_root" "--config-root=$SPACEWRIGHT_CONFIG_ROOT" "--state-root=$SPACEWRIGHT_STATE_ROOT"
+                exit $status
+            end
+            command node "$package_root/configurator/state-cli.mjs" apply auto --dry-run --recover-unresponsive-yabai $output_args \
+                "--package-root=$package_root" "--config-root=$SPACEWRIGHT_CONFIG_ROOT" "--state-root=$SPACEWRIGHT_STATE_ROOT"
+            exit $status
+        end
         if test "$mode" = auto
             set -l setup_state (__spacewright_shortcut_setup mode:auto $argv[2..-1])
             or begin
@@ -468,6 +492,7 @@ switch "$command_name"
             '    --save-checkpoint     save verified Space labels without changing the desktop' \
             '    --unresponsive        explicitly restart a timed-out yabai and restore verified Space labels' \
             '  mode auto                arrange the current confirmed setup; keep display geometry' \
+            '  mode auto --recover-unresponsive-yabai   opt in to one guarded service restart' \
             '  mode solo|wide|tall      deliberately switch display and workspace with progress feedback' \
             '  workspace ID [MODE]      arrange one workspace; v3 resolves configuration automatically' \
             '  setup COMMAND            detect, show, confirm, activate, or report the current display setup' \

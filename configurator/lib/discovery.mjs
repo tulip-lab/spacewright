@@ -7,6 +7,17 @@ import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 const packageRoot=fileURLToPath(new URL('../..',import.meta.url));
 const execFileAsync=promisify(execFile);
+export const YABAI_QUERY_TIMEOUT_EXIT = 80;
+
+export function discoveryFailure(snapshot) {
+  return Object.assign(new Error(snapshot.message || 'incomplete discovery; no mutation permitted'), {
+    code: snapshot.queryTimeouts?.length ? 'SPACEWRIGHT_YABAI_QUERY_TIMEOUT' : 'SPACEWRIGHT_DISCOVERY_INCOMPLETE'
+  });
+}
+function queryError(message, code) {
+  return Object.assign(new Error(message), { code: code === 124 ? 'SPACEWRIGHT_TIMEOUT' : 'SPACEWRIGHT_QUERY_FAILED' });
+}
+
 async function runReadOnly(executable,args,{deadline=Date.now()+5000,signal}={}) {
   if(signal?.aborted)throw signal.reason || new Error('cancelled');
   const timeout=deadline-Date.now();
@@ -25,8 +36,9 @@ function runScreenHelper(args, options, run = runReadOnly) {
     : run('/usr/bin/swift', [join(packageRoot, 'helpers', 'spacewright-screen-geometry.swift'), ...args], options);
 }
 
-export async function readDesktopStatus({ deadline = Date.now() + 5000, signal } = {}) {
-  const result = await runScreenHelper(['--desktop-state'], { deadline, signal });
+export async function readDesktopStatus({ deadline = Date.now() + 5000, signal, includeSpaces = false } = {}) {
+  const args = includeSpaces ? ['--desktop-state', '--space-roster'] : ['--desktop-state'];
+  const result = await runScreenHelper(args, { deadline, signal });
   if (result.code) return { status: 'desktop_state_unknown' };
   try { return JSON.parse(result.stdout); }
   catch { return { status: 'desktop_state_unknown' }; }
@@ -72,7 +84,7 @@ export async function discoverGridGeometry(displays,spaces,{executable='yabai',d
   // IDs. Native yabai always supplies IDs; its usable frame must be discovered.
   if(!displays.some(d=>d.id && !d.gridGeometry))return displays;
   const result=await runScreenHelper([],{deadline:Math.min(deadline,Date.now()+5000),signal},run);
-  if(result.code)throw new Error(`usable display geometry unavailable: ${result.stderr}`);
+  if (result.code) throw queryError(`usable display geometry unavailable: ${result.stderr}`, result.code);
   const native=JSON.parse(result.stdout);
   onDesktop(native.desktop);
   const screens=native.displays;
@@ -83,7 +95,7 @@ export async function discoverGridGeometry(displays,spaces,{executable='yabai',d
   if (!displays.some(needsGrid)) return displays;
   const config=async args=>{
     const r=await run(executable,['-m','config',...args],{deadline:Math.min(deadline,Date.now()+3000),signal});
-    if(r.code)throw new Error(`grid configuration query failed: ${r.stderr}`);
+    if (r.code) throw queryError(`grid configuration query failed: ${r.stderr}`, r.code);
     return r.stdout.trim();
   };
   const external=(await config(['external_bar'])).split(':');
@@ -273,6 +285,11 @@ export async function discoverDisplays({ deadline = Date.now() + 10000, signal, 
   }
 }
 
+export function discoverSpaceMetadata({ deadline = Date.now() + 2500, signal, executable = 'yabai' } = {}) {
+  const { queryCollection } = discoveryQueries(executable, deadline, signal);
+  return queryCollection('spaces', 'space', 64);
+}
+
 export async function discoverFocusState(machine, { deadline, signal, executable = 'yabai' }) {
   const { queryCollection } = discoveryQueries(executable, deadline, signal);
   const capturedAt = new Date().toISOString();
@@ -284,7 +301,8 @@ export async function discoverFocusState(machine, { deadline, signal, executable
       ...(missingQueries.length && { message: `unstable desktop discovery: ${missingQueries.join(', ')}` }) }, machine);
   } catch (error) {
     if (signal?.aborted) throw signal.reason || error;
-    return { completeness: 'unavailable', message: error.message };
+    return { completeness: 'unavailable', message: error.message,
+      ...(error.code === 'SPACEWRIGHT_TIMEOUT' && { queryTimeouts: ['focus'] }) };
   }
 }
 
@@ -299,6 +317,8 @@ export async function discoverState(machine = {}, { deadline = Date.now() + 1500
     queryCollection('spaces','space',64),
     query('--windows')
   ]);
+  const queryTimeouts = ['displays', 'spaces', 'windows'].filter((_, index) =>
+    results[index].status === 'rejected' && results[index].reason.code === 'SPACEWRIGHT_TIMEOUT');
   let displays = results[0].status === 'fulfilled' ? results[0].value : [];
   let spaces = results[1].status === 'fulfilled' ? results[1].value : [];
   let windows = results[2].status === 'fulfilled' ? results[2].value : [];
@@ -309,7 +329,10 @@ export async function discoverState(machine = {}, { deadline = Date.now() + 1500
   const initialIdentities = nativeDesktop ? identities(displays, spaces) : null;
   let nativeFrames=null, desktop;
   try { displays=await discoverGridGeometry(displays,spaces,{executable,deadline,signal,gridScope,onWindowFrames:value=>{nativeFrames=value;},onDesktop:value=>{desktop=value;}}); }
-  catch(error) { missingQueries.push(`grid_geometry:${error.message}`); }
+  catch (error) {
+    missingQueries.push(`grid_geometry:${error.message}`);
+    if (error.code === 'SPACEWRIGHT_TIMEOUT') queryTimeouts.push('grid_geometry');
+  }
   if (results[2].status === 'rejected') {
     windows = [];
     if (!spaces.length) {
@@ -323,6 +346,7 @@ export async function discoverState(machine = {}, { deadline = Date.now() + 1500
         else {
           const query = `windows:space:${spaces[index].index}`;
           missingQueries.push(query);
+          if (result.reason.code === 'SPACEWRIGHT_TIMEOUT' && !queryTimeouts.includes('windows')) queryTimeouts.push('windows');
           failures.push(`${query}: ${result.reason.message}`);
         }
       });
@@ -334,9 +358,17 @@ export async function discoverState(machine = {}, { deadline = Date.now() + 1500
   }
   if (nativeDesktop && !missingQueries.length) {
     try {
-      const [confirmedDisplays, confirmedSpaces] = await Promise.all([
+      const confirmed = await Promise.allSettled([
         queryCollection('displays','display',16), queryCollection('spaces','space',64)
       ]);
+      for (const [index, result] of confirmed.entries()) {
+        if (result.status === 'rejected' && result.reason.code === 'SPACEWRIGHT_TIMEOUT') {
+          queryTimeouts.push(index === 0 ? 'displays' : 'spaces');
+        }
+      }
+      const failure = confirmed.find(result => result.status === 'rejected');
+      if (failure) throw failure.reason;
+      const [confirmedDisplays, confirmedSpaces] = confirmed.map(result => result.value);
       if (identities(confirmedDisplays, confirmedSpaces) !== initialIdentities
         || desktop?.status === 'ready' && displays.some(d => !desktop.displayUuids?.includes(d.uuid.toUpperCase()))) {
         missingQueries.push('desktop_changed_during_discovery');
@@ -357,7 +389,7 @@ export async function discoverState(machine = {}, { deadline = Date.now() + 1500
   const processes = await processIdentities(pids);
   windows = windows.map((w) => ({ ...w, processFingerprint: processes.get(Number(w.pid)) || null }));
   const completeness = missingQueries.length ? (displays.length || spaces.length || windows.length ? 'partial' : 'unavailable') : 'complete';
-  return normalizeSnapshot({ capturedAt, displays, spaces: protectUnconfirmedOccupancy(spaces, windows, nativeDesktop), windows, completeness, missingQueries,
+  return normalizeSnapshot({ capturedAt, displays, spaces: protectUnconfirmedOccupancy(spaces, windows, nativeDesktop), windows, completeness, missingQueries, queryTimeouts,
     ...(nativeDesktop && { desktop: desktop || { status: 'desktop_state_unknown' } }),
     ...(completeness !== 'complete' ? { message: `live yabai discovery ${completeness}; missing ${missingQueries.join(', ')}${failures.length ? ` (${failures.join('; ')})` : ''}` } : {}) }, machine);
 }
