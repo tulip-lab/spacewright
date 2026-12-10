@@ -101,6 +101,7 @@ export function normalizeSnapshot(raw = {}, machine = {}) {
     snapshotId: digest(snapshotCore).slice(0, 20),
     capturedAt: raw.capturedAt || new Date().toISOString(),
     ...(raw.desktop && { desktop: raw.desktop }),
+    ...(raw.queryTimeouts?.length && { queryTimeouts: raw.queryTimeouts }),
     ...(raw.message ? { message: String(raw.message) } : {})
   };
 }

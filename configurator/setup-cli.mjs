@@ -52,7 +52,11 @@ async function detectDisplays() {
     return JSON.parse(input);
   }
   if (flags.snapshot) return JSON.parse(await readFile(resolve(flags.snapshot), 'utf8'));
-  const snapshot = await discoverDisplays({ deadline: Date.now() + 5000 });
+  let snapshot = await discoverDisplays({ deadline: Date.now() + 5000 });
+  if (command === 'shortcut' && positional[0] === 'mode:auto' && !flags['dry-run']
+    && snapshot.code === 'SPACEWRIGHT_TIMEOUT') {
+    snapshot = await discoverDisplays({ deadline: Date.now() + 2000 });
+  }
   if (!snapshot.unavailable) return snapshot;
   const code = snapshot.code === 'SPACEWRIGHT_TIMEOUT' ? 'display_query_timeout' : 'display_query_failed';
   const message = code === 'display_query_timeout'

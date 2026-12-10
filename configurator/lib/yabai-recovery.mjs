@@ -36,14 +36,19 @@ export function recoveryPreview(snapshot) {
 export function createLabelCheckpoint(snapshot, configDigest) {
   recoveryPreview(snapshot);
   const displays = snapshot.displays.map(({ uuid, frame, ignored }) => ({ uuid, frame, ignored: Boolean(ignored) }));
-  const spaces = snapshot.spaces.map(({ uuid, label, display }) => ({ uuid, label,
+  const spaces = snapshot.spaces.map(({ uuid, label, display }) => ({ uuid, label, displayIndex: display,
     displayUuid: snapshot.displays.find(item => item.index === display)?.uuid }));
   if (spaces.some(space => !space.displayUuid)) throw new Error('Space display ownership is incomplete');
   if (!spaces.some(space => space.label && displays.some(display => display.uuid === space.displayUuid && !display.ignored))) {
     throw new Error('no managed Space labels to checkpoint');
   }
+  const desktop = snapshot.desktop;
+  const nativeLayout = desktop?.status === 'ready' && desktop.displayLayout?.length === displays.length
+    && equal(sorted(desktop.displayUuids || []), sorted(displays.map(display => display.uuid.toUpperCase())))
+    ? desktop.displayLayout : null;
   return { schemaVersion: 1, kind: 'cold_labels', status: 'saved', configDigest,
-    capturedAt: snapshot.capturedAt, displays, spaces };
+    capturedAt: snapshot.capturedAt, displays, spaces,
+    ...(nativeLayout && { nativeLayout, builtInDisplayUuids: snapshot.displays.filter(display => display.builtIn).map(display => display.uuid) }) };
 }
 
 export function labelRecoveryPreview(checkpoint, configDigest) {
@@ -72,13 +77,42 @@ export function labelRecoveryPreview(checkpoint, configDigest) {
     sideEffects: ['restart_yabai', 'reload_yabairc', 'restore_verified_space_labels'] };
 }
 
+export function assertNativeSpaceRoster(checkpoint, desktop) {
+  const observed = desktop?.spaces;
+  if (!Array.isArray(observed) || !observed.length) {
+    throw new Error('cannot verify the current Space roster independently of yabai');
+  }
+  const key = ({ uuid, displayUuid }) => `${displayUuid.toUpperCase()}:${uuid.toUpperCase()}`;
+  if (observed.some(space => typeof space?.uuid !== 'string' || !space.uuid
+    || typeof space.displayUuid !== 'string' || !space.displayUuid || space.type !== 0)
+    || !equal(sorted(observed.map(key)), sorted(checkpoint.spaces.map(key)))) {
+    throw new Error('live Space roster differs from the checkpoint or contains a fullscreen Space');
+  }
+}
+
+export function assertCurrentSpaceMetadata(checkpoint, spaces) {
+  const expected = new Map(checkpoint.spaces.map(space => [space.uuid, space]));
+  if (spaces.length !== expected.size || new Set(spaces.map(space => space.uuid)).size !== expected.size
+    || spaces.some(space => {
+      const previous = expected.get(space.uuid);
+      return !previous || !Number.isInteger(previous.displayIndex) || space.display !== previous.displayIndex
+        || space.label !== previous.label || (space.type || space.layout) !== 'float'
+        || space['is-native-fullscreen'] === true;
+    })) {
+    throw new Error('current yabai Space labels, layout or ownership do not match the checkpoint');
+  }
+}
+
 export function assertYabaiUnresponsive(probe) {
-  if (probe.code === 0) throw new Error('yabai answered the display query; use spacewright repair-yabai for guarded recovery');
+  if (probe.code === 0) throw Object.assign(
+    new Error('yabai answered the display query; use spacewright repair-yabai for guarded recovery'),
+    { code: 'SPACEWRIGHT_YABAI_RESPONSIVE' }
+  );
   if (!probe.timedOut) throw new Error(`cannot establish a yabai display query timeout: ${probe.stderr || probe.code}`);
 }
 
 export async function recoverUnresponsiveYabai({ checkpoint, configDigest, probe, discover, discoverSpaces,
-  check, mutate, persist, consume, delay = ms => new Promise(resolve => setTimeout(resolve, ms)) }) {
+  check, mutate, persist, consume, restart, delay = ms => new Promise(resolve => setTimeout(resolve, ms)) }) {
   const preview = labelRecoveryPreview(checkpoint, configDigest);
   const order = items => [...items].sort((a, b) => a.uuid.localeCompare(b.uuid));
   const managed = new Set(preview.spaces.map(space => space.uuid));
@@ -101,9 +135,10 @@ export async function recoverUnresponsiveYabai({ checkpoint, configDigest, probe
     assertYabaiUnresponsive(await probe());
     await consume('serviceRecovery');
     await check();
-    checkpoint = { ...checkpoint, status: 'restart_attempted' };
-    await persist(checkpoint);
-    await mutate(['--restart-service'], { type: 'restart_yabai', reversible: false }, async () => {
+    const armRestart = async () => {
+      await persist({ ...checkpoint, status: 'restart_attempted' });
+    };
+    const verifyRestart = async () => {
       for (let attempt = 0; attempt < 8; attempt++) {
         await check();
         const current = await discoverSpaces();
@@ -112,7 +147,12 @@ export async function recoverUnresponsiveYabai({ checkpoint, configDigest, probe
         await delay(150);
       }
       throw new Error('yabai did not become responsive after restart');
-    });
+    };
+    if (restart) await restart({ armRestart, verifyRestart, checkpoint });
+    else {
+      await armRestart();
+      await mutate(['--restart-service'], { type: 'restart_yabai', reversible: false }, verifyRestart);
+    }
   }
   await read(discover);
   await persist({ ...checkpoint, status: 'restoring' });

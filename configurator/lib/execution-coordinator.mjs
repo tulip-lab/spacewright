@@ -6,6 +6,7 @@ import { randomBytes } from 'node:crypto';
 import { operationRecords } from './operation-journal.mjs';
 const exec = promisify(execFile);
 // Kept here to avoid an initialization cycle with the authenticated consumer.
+export const YABAI_MUTATION_TIMEOUT_EXIT = 81;
 export const DEFAULT_BUDGETS=Object.freeze({confirmation:256,commandRetry:2,appRecovery:2,serviceRecovery:1,reconciliation:1});
 export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 export async function readJson(path, fallback = null) {
@@ -194,7 +195,7 @@ export async function assertExecutionAllowed(stateRoot,env=process.env,pid=proce
   if(Date.now()>=new Date(owner.deadlineAt).getTime())throw Object.assign(new Error('execution deadline exceeded'),{code:'SPACEWRIGHT_TIMEOUT'});
   return owner;
 }
-export async function runBounded(executable, args, { env = process.env, deadline = Date.now() + 120000, signal, onChild = () => {}, onOutput = () => {}, graceMs = 750 } = {}) {
+export async function runBounded(executable, args, { env = process.env, deadline = Date.now() + 120000, signal, onChild = () => {}, onOutput = () => {}, beforeExecute, graceMs = 750 } = {}) {
   if (signal?.aborted) throw signal.reason || new Error('cancelled');
   const remaining = deadline - Date.now();
   if (remaining <= 0) throw Object.assign(new Error('execution deadline exceeded'), { code: 'SPACEWRIGHT_TIMEOUT' });
@@ -213,9 +214,14 @@ export async function runBounded(executable, args, { env = process.env, deadline
     child.once('close', (code, signalName) => resolve({ code: code ?? 130, signal: signalName, ...output }));
   });
   completion.catch(() => {});
+  let released = false;
   try {
     await onChild(child);
-    if(reason)throw reason;
+    if (reason) throw reason;
+    if (beforeExecute) await beforeExecute();
+    if (reason) throw reason;
+    if (Date.now() >= deadline) throw Object.assign(new Error('execution deadline exceeded'), { code: 'SPACEWRIGHT_TIMEOUT' });
+    released = true;
     await new Promise((resolve,reject)=>{child.stdio[3].once('error',reject);child.stdio[3].end('execute\n',error=>error?reject(error):resolve());});
     const result = await completion;
     if (stopping) await stopping;
@@ -223,6 +229,10 @@ export async function runBounded(executable, args, { env = process.env, deadline
     if (child.pid && groupIsLive(child.pid)) await stopGroup(child.pid);
     if (reason) throw reason;
     return result;
-  } catch (error) { await stopGroup(child.pid); throw error; }
+  } catch (error) {
+    if (beforeExecute && !released) error.commandNotReleased = true;
+    await stopGroup(child.pid);
+    throw error;
+  }
   finally { clearTimeout(timeout); signal?.removeEventListener('abort', abort); if (stopping) await stopping; await onChild(null); }
 }
