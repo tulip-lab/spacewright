@@ -46,13 +46,14 @@ export function validatePlanObjects(plan,snapshot,workspaceId) {
   const selected = plan.selectedWindows.filter(window => workspaceId === undefined || window.workspaceId === workspaceId);
   for(const expected of selected) {
     const matches = snapshot.windows.filter(w => w.id === expected.id);
-    if (matches.length !== 1) throw new Error('fixed object precondition changed; replan required');
+    if (matches.length !== 1) throw Object.assign(new Error(`fixed object precondition changed: ${expected.app} window ${expected.id} is missing or duplicated; replan required`), { code: matches.length ? undefined : WINDOWS_CHANGED });
     const [current] = matches;
-    if (!sameWindowIdentity(expected, current) || !selectorResult(current, {
+    const controlsUnavailable = current.hasAxReference === false && expected.workspaceId !== '__sandbox';
+    if (!sameWindowIdentity(expected, current) || controlsUnavailable || !selectorResult(current, {
       windowId: expected.id, appNames: [expected.app], selector: expected.selector
     }).matches) {
       const code = !current || sameWindowIdentity(expected, current) ? WINDOWS_CHANGED : undefined;
-      throw Object.assign(new Error('fixed object precondition changed; replan required'), { code });
+      throw Object.assign(new Error(`fixed object precondition changed: ${expected.app} window ${expected.id}: ${controlsUnavailable ? 'Accessibility reference became unavailable' : 'identity or window controls changed'}; replan required`), { code });
     }
   }
   return snapshot;
@@ -152,7 +153,12 @@ async function focusSpace(snapshot, anchor, type, mutate) {
     }
     const focused = resolveFocusAnchor(complete(after), anchor);
     if (!focused.focused || !focused.visible) {
-      throw Object.assign(new Error('Space focus did not settle'), { code: 'SPACEWRIGHT_FOCUS_PENDING' });
+      const actual = after.spaces.find(item => item.focused);
+      const name = item => item ? item.label || `Space ${item.index}` : 'no confirmed Space';
+      throw Object.assign(new Error(`Space focus did not settle: expected ${name(focused)}, observed ${name(actual)}`), {
+        code: 'SPACEWRIGHT_FOCUS_PENDING', focus: { expected: focusAnchor(after, focused), actual: actual ? focusAnchor(after, actual) : null,
+          targetVisible: focused.visible }
+      });
     }
     return true;
   });

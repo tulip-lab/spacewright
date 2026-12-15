@@ -33,7 +33,7 @@ export function resolvePlanContext(portableConfig, { machine, hardware, snapshot
 
 export async function planDesktop({ config, runtime, target, snapshot, machine, stateRoot, signal,
   contextSnapshot, sandboxWindowIds, sandboxGeometryRetained, displayProfile, displayPrepared, attemptedOptionalWindows,
-  allowOptionalAxRecovery, activeMinimums: frozenMinimums, adaptiveRetentions = [] }) {
+  allowOptionalAxRecovery, allowSingleAxRecovery, automaticRecovery, activeMinimums: frozenMinimums, adaptiveRetentions = [] }) {
   const layout = await readVerifiedLayout(stateRoot);
   const activeMinimums = frozenMinimums ?? [...await readAdaptiveMinimums(stateRoot), ...(layout.adaptiveMinimums || [])];
   const options = { contextSnapshot, sandboxWindowIds, displayBindings: currentDisplayBindings(snapshot, machine),
@@ -57,7 +57,7 @@ export async function planDesktop({ config, runtime, target, snapshot, machine, 
       // This read only determines whether an absent optional app can be reopened.
     }
   }
-  const planning = { attemptedOptionalWindows, runningApps, displayPrepared, allowOptionalAxRecovery,
+  const planning = { attemptedOptionalWindows, runningApps, displayPrepared, allowOptionalAxRecovery, allowSingleAxRecovery, automaticRecovery,
     ...(snapshot.desktop && { desktopIssue: desktopStateError(snapshot.desktop) }) };
   const savedReceipts = layout.sandbox?.configDigest === desired.configDigest ? layout.sandbox.receipts : [];
   const comparison = compareState(snapshot, desired, machine, {

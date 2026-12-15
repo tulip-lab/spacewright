@@ -30,6 +30,44 @@ const machine = (hardwareProfile, bindings, extra = {}) => ({
   ...extra
 });
 
+test('resolution selects the first matching override for the bound display without changing workspace identity', () => {
+  const config = starterV3();
+  const setup = config.hardwareProfiles.mac_mini.setups.wide_tall;
+  setup.lanes[0].workspaceOrder = [];
+  setup.lanes[1].workspaceOrder = ['coding'];
+  config.workspaces.coding.configurations.compact = {
+    ...structuredClone(config.workspaces.coding.configurations.wide),
+    command: 'compact_coding',
+    spaceLabel: 'compact_coding'
+  };
+  setup.workspaceSizeOverrides = { coding: [{ configuration: 'compact', maxWidth: 1300, maxHeight: 1800 }] };
+  const local = machine('mac_mini', { wide: 'W', tall: 'T' }, { topologySelections: { 'external:tall+external:wide': 'wide_tall' } });
+  const displays = [
+    { index: 1, uuid: 'W', frame: { x: 0, y: 0, w: 2304, h: 1296 } },
+    { index: 2, uuid: 'T', frame: { x: -1300, y: 0, w: 1300, h: 1800 } }
+  ];
+  const resolve = () => resolveV3(config, { machine: local, snapshot: snapshot(displays) });
+  const compact = resolve();
+  assert.equal(compact.setupId, 'wide_tall');
+  assert.equal(compact.workspaceConfigurations.coding, 'compact');
+  assert.equal(compileV3(config, compact).workspace_configurations.coding, 'compact');
+  for (const frame of [{ w: 1301, h: 1800 }, { w: 1300, h: 1801 }]) {
+    Object.assign(displays[1].frame, frame);
+    const larger = resolve();
+    assert.equal(larger.workspaceConfigurations.coding, 'wide');
+    assert.equal(larger.topologyKey, compact.topologyKey);
+    const identity = result => {
+      const { command, spaceLabel } = result.v2.workspaces.coding.variants.wide;
+      return { command, spaceLabel };
+    };
+    assert.deepEqual(identity(larger), identity(compact));
+  }
+  setup.workspaceSizeOverrides.coding.push({ configuration: 'compact', maxWidth: 1200, maxHeight: 1700 });
+  assert.ok(validateV3(config).errors.some(error => error.includes('hidden by an earlier size override')));
+  setup.workspaceSizeOverrides.coding = [{ configuration: 'unknown', maxWidth: 1300 }];
+  assert.ok(validateV3(config).errors.some(error => error.includes('unknown configuration')));
+});
+
 test('v3 schema is valid JSON and starter validates', async () => {
   const schema = JSON.parse(await readFile(new URL('../../schemas/spacewright-v3.schema.json', import.meta.url), 'utf8'));
   assert.equal(schema.properties.version.const, 3);

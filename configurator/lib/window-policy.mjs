@@ -53,17 +53,36 @@ export function assertWindowCensus(expected, windows, selected = []) {
   return current;
 }
 
-export function assertReplanSelections(before, after) {
+function replanWindowError(window, detail, reason) {
+  return Object.assign(new Error(`${window.app} window ${window.id}${window.role ? ` (${window.workspaceId}/${window.role})` : ''}: ${detail}; replan required`), {
+    code: 'SPACEWRIGHT_REPLAN_SELECTION', windowChange: { windowId: window.id, app: window.app,
+      workspaceId: window.workspaceId, role: window.role, reason }
+  });
+}
+
+export function assertReplanSelections(before, after, effects = []) {
   const oldWindows = before.plan.preconditions.windows;
   const newWindows = after.plan.preconditions.windows;
-  if (new Set(newWindows.map(window => window.id)).size !== newWindows.length
-    || oldWindows.some(old => newWindows.some(current => current.id === old.id && !sameWindowIdentity(old, current)))) {
-    throw new Error('window identity changed during automatic replan');
-  }
+  const duplicate = newWindows.find((window, index) => newWindows.findIndex(candidate => candidate.id === window.id) !== index);
+  if (duplicate) throw replanWindowError(duplicate, 'window ID is duplicated', 'ambiguous_identity');
+  const reused = oldWindows.find(old => newWindows.some(current => current.id === old.id && !sameWindowIdentity(old, current)));
+  if (reused) throw replanWindowError(reused, 'application process or window identity changed', 'identity_changed');
   for (const old of before.plan.selectedWindows) {
     const role = before.plan.workspaces.find(workspace => workspace.workspaceId === old.workspaceId)?.windows.find(role => role.role === old.role);
     const current = after.plan.selectedWindows.find(window => window.id === old.id);
-    if (!current && !after.snapshot.windows.some(window => window.id === old.id)) {
+    const live = after.snapshot.windows.find(window => window.id === old.id);
+    if (!current && live?.hasAxReference === false && role && !role.required && old.processFingerprint
+      && sameWindowIdentity(old, live) && live.frameVerified && !live.minimized && !live.hidden && !live.sticky && !live.nativeFullscreen) {
+      const previous = before.snapshot.windows.find(window => window.id === old.id);
+      const origin = before.snapshot.spaces.find(space => space.index === previous?.space);
+      const destination = after.snapshot.spaces.find(space => space.index === live.space);
+      const verifiedMove = effects.some(effect => effect.type === 'move_window' && effect.status === 'verified_success'
+        && effect.windowId === old.id && sameWindowIdentity(old, effect.identity) && destination?.uuid === effect.spaceUuid);
+      const replacement = after.plan.selectedWindows.some(window => window.workspaceId === old.workspaceId && window.role === old.role
+        && !before.plan.selectedWindows.some(previous => previous.id === window.id));
+      if (!replacement && destination && !destination.ignoredDisplay && (destination.uuid === origin?.uuid || verifiedMove)) continue;
+    }
+    if (!current && !live) {
       const beforeRole = before.plan.selectedWindows.filter(window => window.workspaceId === old.workspaceId && window.role === old.role);
       const afterRole = after.plan.selectedWindows.filter(window => window.workspaceId === old.workspaceId && window.role === old.role);
       const replacements = afterRole.filter(window => !beforeRole.some(previous => previous.id === window.id));
@@ -77,8 +96,14 @@ export function assertReplanSelections(before, after) {
       if (role && beforeRole.length === 1 && afterRole.length === 1 && originalSpace && replacementSpace?.uuid === originalSpace.uuid
         && old.processFingerprint && sameWindowIdentity({ ...old, id: replacement.id }, replacement)) continue;
     }
-    if (!current || old.workspaceId !== current.workspaceId || old.role !== current.role || !sameWindowIdentity(old, current)) {
-      throw new Error('planned window selection or ownership changed during automatic replan');
+    if (current && (old.workspaceId !== current.workspaceId || old.role !== current.role)) {
+      throw replanWindowError(old, `selection ownership changed to ${current.workspaceId}/${current.role}`, 'ownership_changed');
+    }
+    if (!current) {
+      const detail = !live ? 'window closed or was replaced' : !live.hasAxReference ? 'Accessibility reference became unavailable'
+        : role && selectorResult(live, role).reasons.length ? `window no longer matches its role (${selectorResult(live, role).reasons.join(', ')})`
+          : 'window is no longer uniquely selected for its role';
+      throw replanWindowError(old, `selection or ownership changed: ${detail}`, !live ? 'window_missing' : !live.hasAxReference ? 'ax_unavailable' : 'selection_changed');
     }
   }
 }

@@ -163,7 +163,7 @@ function diaSpaceObservations(snapshot, workspace, role, displayUuid) {
   return observations;
 }
 
-export function optionalAxRecoveryWindows(preparations, snapshot) {
+export function optionalAxRecoveryWindows(preparations, snapshot, { allowSingle = false } = {}) {
   if (snapshot.completeness !== 'complete') return [];
   const apps = new Map();
   const diaWindows = new Map();
@@ -186,12 +186,15 @@ export function optionalAxRecoveryWindows(preparations, snapshot) {
       continue;
     }
     if (!optionalAxApps.has(role.appKey)) continue;
-    const window = snapshot.windows.find(item => item.id === preparation.window.id);
-    if (space && window?.space === space.index && sameWindowIdentity(preparation.window, window)
+    const candidates = snapshot.windows.filter(window => role.appNames.includes(window.app)
+      && (role.windowId == null || role.windowId === window.id) && isUnavailableOptionalWindow(window));
+    const window = candidates.length === 1 ? candidates[0] : null;
+    if (space && snapshot.displays.find(display => display.index === space.display)?.uuid === preparation.displayUuid
+      && window?.space === space.index && sameWindowIdentity(preparation.window, window)
       && window.pid > 0 && window.processFingerprint && isUnavailableOptionalWindow(window)
       && !selectRole(snapshot.windows, role).eligible.length) apps.set(window.app, window);
   }
-  const otherApps = apps.size >= 2 && new Set([...apps.values()].map(window => window.pid)).size >= 2
+  const otherApps = allowSingle || new Set([...apps.values()].map(window => window.pid)).size >= 2
     ? [...apps.values()].map(identity) : [];
   return [...diaWindows.values(), ...otherApps];
 }
@@ -204,6 +207,9 @@ export function preparationsFor(snapshot,desired,{attemptedOptionalWindows=new S
     ...finalWindowOwners(desired.workspaces,desired.contextualApps),
     ...finalWindowOwners(desired.workspaces.filter(workspace=>workspaceIsActive(snapshot,workspace)),desired.contextualApps)
   ]);
+  const uniquelyManagedLabel = label => desired.labelOwners
+    ? Object.hasOwn(desired.labelOwners, label) && desired.labelOwners[label].length === 1
+    : desired.workspaces.filter(item => item.label === label).length === 1;
   const observations=spaceObservations(snapshot,desired,owners,{ attemptedOptionalWindows, displayBindings });
   const preparations=[...observations],seen=new Set();
   for(const workspace of desired.workspaces)for(const role of workspace.windows) {
@@ -258,12 +264,11 @@ export function preparationsFor(snapshot,desired,{attemptedOptionalWindows=new S
         const candidates = snapshot.windows.filter(w => role.appNames.includes(w.app)
           && (role.windowId == null || role.windowId === w.id) && isUnavailableOptionalWindow(w));
         const inTarget = candidates.filter(w => w.space === spaces[0].index);
-        // A display transition can strand Calendar on the same display or
-        // Cyberduck on the old display. Observe only a unique window in a
-        // managed Space. The normal planner owns any subsequent move.
-        const origin = candidates.length === 1 && (role.appKey === 'calendar' || cyberduckOnSidecar)
+        // Observe a unique window in a managed Space. Keep recovery on the
+        // same display except for the existing Sidecar Cyberduck policy.
+        const origin = candidates.length === 1
           && snapshot.spaces.find(s => s.index === candidates[0].space && (cyberduckOnSidecar || s.display === spaces[0].display)
-            && !s.ignoredDisplay && desired.workspaces.some(item => item.label === s.label));
+            && !s.ignoredDisplay && uniquelyManagedLabel(s.label));
         const observed = inTarget.length ? inTarget : origin ? candidates : [];
         if (observed.length === 1) {
           const observation = boundedSpaceObservation(snapshot, workspace, role, observed[0]);

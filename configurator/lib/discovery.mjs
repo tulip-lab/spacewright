@@ -8,6 +8,8 @@ import { join } from 'node:path';
 const packageRoot=fileURLToPath(new URL('../..',import.meta.url));
 const execFileAsync=promisify(execFile);
 export const YABAI_QUERY_TIMEOUT_EXIT = 80;
+export const MISSION_CONTROL_EXIT = 82;
+export const MISSION_CONTROL_ACTIVE = 'SPACEWRIGHT_MISSION_CONTROL_ACTIVE';
 
 export function discoveryFailure(snapshot) {
   return Object.assign(new Error(snapshot.message || 'incomplete discovery; no mutation permitted'), {

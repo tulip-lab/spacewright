@@ -97,39 +97,13 @@ function spacewright_config_status --description "Report configuration source an
     set -l v3_file (spacewright_config_v3_file)
     set -l runtime_file (spacewright_config_runtime_file)
     set -l source_file "$v2_file"
-    set -l source_version 2
     if test -r "$v3_file"
         set source_file "$v3_file"
-        set source_version 3
     else if not test -r "$v2_file"
-        jq -n --arg source (spacewright_config_user_file) '{version:1, source:$source, compiled_runtime:null, current:true}'
-        return 0
+        jq -n --arg source (spacewright_config_user_file) '{version:1, source:$source, compiled_runtime:null, current:true, status:"current"}'
+        return $status
     end
-    set -l source_hash (__spacewright_config_sha256 "$source_file")
-    set -l compiled_hash (jq -r '.generated.source_sha256 // empty' "$runtime_file" 2>/dev/null)
-    set -l format_version (jq -r '.generated.format_version // empty' "$runtime_file" 2>/dev/null)
-    set -l compiler_version (jq -r '.generated.compiler_version // empty' "$runtime_file" 2>/dev/null)
-    set -l generation_id (jq -r '.generated.generation_id // empty' "$runtime_file" 2>/dev/null)
-    set -l current false
-    if test -n "$source_hash"; and test "$source_hash" = "$compiled_hash"; and test "$format_version" = 2; and test "$compiler_version" = 6
-        set current true
-    end
-    if test "$source_version" = 3
-        set -l candidate (command node "$SPACEWRIGHT_PACKAGE_ROOT/configurator/cli.mjs" compile "$source_file" "--state-root=$SPACEWRIGHT_STATE_ROOT")
-        if test $status -ne 0; or test (printf '%s\n' "$candidate" | jq -r '.generated.generation_id // empty') != "$generation_id"
-            set current false
-        end
-    end
-    jq -n \
-        --arg source "$source_file" \
-        --arg runtime "$runtime_file" \
-        --arg source_hash "$source_hash" \
-        --arg compiled_hash "$compiled_hash" \
-        --arg generation_id "$generation_id" \
-        --argjson current "$current" \
-        --argjson source_version "$source_version" \
-        '{version:$source_version, source:$source, compiled_runtime:$runtime, source_sha256:$source_hash, compiled_source_sha256:$compiled_hash, generation_id:$generation_id, current:$current}'
-    test "$current" = true
+    command node "$SPACEWRIGHT_PACKAGE_ROOT/configurator/cli.mjs" status "$source_file" "$runtime_file" "--state-root=$SPACEWRIGHT_STATE_ROOT"
 end
 
 function workspace_config_check --description "Validate the effective SpaceWright v1 configuration"

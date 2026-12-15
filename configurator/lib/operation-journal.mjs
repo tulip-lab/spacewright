@@ -41,6 +41,8 @@ export async function journalMutation({stateRoot,runId,intent,run,verify}) {
     return result;
   } catch (error) {
     record.error=error.message;
+    if (error.code) record.errorCode = error.code;
+    if (error.focus) record.focus = error.focus;
     if (record.exitCode != null) record.status='failed';
     if(error.code==='SPACEWRIGHT_CANCELLED')record.status='cancelled';
     if(error.code==='SPACEWRIGHT_TIMEOUT')record.status='timed_out';

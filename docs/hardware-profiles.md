@@ -119,6 +119,28 @@ configurations. For example, `coding` might define `laptop`, `wide`, and
 }
 ```
 
+Use `workspaceSizeOverrides` on a setup when one workspace needs a different
+layout at a smaller macOS scaled resolution. Rules use the logical width and
+height of the display bound to that workspace's lane. For example:
+
+```json
+{
+  "workspaceSizeOverrides": {
+    "coding": [
+      { "maxWidth": 1300, "maxHeight": 1800, "configuration": "compact" }
+    ]
+  }
+}
+```
+
+A rule must provide at least one maximum, and every maximum in that rule must
+match. The first matching rule wins. The assigned configuration remains the
+fallback and supplies the Space label and command identity in both cases.
+Grid and adaptive layouts still use the actual usable frame after selection.
+Changing a display's scaling within the same confirmed setup requires no new
+confirmation and does not change the display mode. Explicit display-profile
+transitions use the setup's base assignments.
+
 Configurations can use the same split-tree and exact 12×12 canvas layouts as
 v2 variants. The v3 compiler projects the active setup into the existing
 deterministic v2 execution engine, preserving the validated plan, preflight,
@@ -210,7 +232,13 @@ and mode-free workspace commands to preserve the ignored display.
 machine state, `executionSetup` resolved from currently connected displays,
 and `generatedSetup` from the last compiled runtime. Auto and workspace
 shortcuts resolve the current confirmed topology. `spacewright config-status`
-checks the generated runtime against that topology.
+checks the generated runtime against live display geometry and bindings.
+Its `live` and `generated` objects show the selected setup and each workspace's
+configuration. `display_context_changed` identifies a display change with
+the same source configuration. `source_invalid` identifies a source error,
+and `display_context_unresolved` indicates that the current setup could not
+be resolved. Existing Auto and workspace shortcuts resolve from the live
+configuration even while the generated runtime is stale.
 
 An app's `minimumWindowSize` can define common `minWidth` and `minHeight` in
 points. In a canvas, a region's `fit.minimumFrom` names the app whose defaults
