@@ -12,7 +12,7 @@ import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import YAML from 'yaml';
 import { compileSkhd, compileV2, migrateV1, starterConfig, validateV2 } from './lib/config-v2.mjs';
-import { compileV3, confirmDisplaySetup, confirmedSetupFor, currentDisplayBindings, describeDisplays, matchingSetups, migrateV2ToV3, resolveV3, resolveSetupDisplayBindings, rememberTopologyBindings, selectHardwareProfile, setupBindingStatus, starterV3, topologyKey, validateV3 } from './lib/config-v3.mjs';
+import { compileV3, confirmDisplaySetup, confirmedSetupFor, currentDisplayBindings, describeDisplays, matchingSetups, migrateV2ToV3, resolveV3, resolveSetupDisplayBindings, resolveWorkspaceConfigurations, rememberTopologyBindings, selectHardwareProfile, setupBindingStatus, starterV3, topologyKey, validateV3 } from './lib/config-v3.mjs';
 import { detectMacHardware } from './lib/hardware-detection.mjs';
 import { captureWorkspace, rebindSnapshotDisplays } from './lib/state-engine.mjs';
 import { planDesktop, resolvePlanContext } from './lib/live-plan.mjs';
@@ -184,7 +184,7 @@ async function v3SetupState(config, machineOverride = null) {
     confirmedSetup,
     activeSetup: machine.activeSetup || null,
     compatibilityMode: setup?.compatibilityMode || null,
-    workspaceConfigurations: setup?.workspaceConfigurations || {},
+    workspaceConfigurations: setup ? resolveWorkspaceConfigurations(config, setup, displays, displayBindings) : {},
     bindingStatus,
     displayBindings,
     ready: Boolean(machine.hardwareProfileConfirmed && confirmedSetup && setupCandidates.includes(confirmedSetup) && bindingStatus.ready),

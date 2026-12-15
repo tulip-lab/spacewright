@@ -15,6 +15,16 @@ function __spacewright_shortcut_setup --inherit-variable package_root
         "--config-root=$SPACEWRIGHT_CONFIG_ROOT" "--state-root=$SPACEWRIGHT_STATE_ROOT" $options
 end
 
+function __spacewright_validate_layout_options
+    for option in $argv
+        if not string match -qr -- '^--(json|dry-run|no-reconcile|recover-unresponsive-yabai|recover-optional-ax)$|^--(expected-plan-id|expected-config-digest|expected-snapshot-id|timeout-seconds)=.+' "$option"
+            echo "spacewright: unsupported layout option $option" >&2
+            return 2
+        end
+    end
+    return 0
+end
+
 set -l command_name $argv[1]
 if test -n "$command_name"
     set -e argv[1]
@@ -163,12 +173,13 @@ switch "$command_name"
             $argv
     case mode
         set -l mode $argv[1]
+        __spacewright_validate_layout_options $argv[2..-1]; or exit $status
         set -l transition_args --mode-transition
         set -l controller_args
         set -l output_args
         contains -- --json $argv[2..-1]; and set output_args --json
-        if string match -q -- '--recover-unresponsive-yabai=*' $argv[2..-1]
-            echo 'spacewright: use --recover-unresponsive-yabai without a value' >&2
+        if contains -- --recover-optional-ax $argv[2..-1]; and test "$mode" != auto
+            echo 'spacewright: --recover-optional-ax requires mode auto or a workspace on the current display setup' >&2
             exit 2
         end
         if contains -- --recover-unresponsive-yabai $argv[2..-1]
@@ -214,7 +225,7 @@ switch "$command_name"
             exit $status
         end
         command node "$package_root/configurator/mode-transition.mjs" run "$mode" \
-            $controller_args $output_args \
+            $controller_args $argv[2..-1] \
             "--package-root=$package_root" \
             "--config-root=$SPACEWRIGHT_CONFIG_ROOT" \
             "--state-root=$SPACEWRIGHT_STATE_ROOT"
@@ -228,8 +239,15 @@ switch "$command_name"
         set -l preview_options $argv[3..-1]
         set -l controller_args
         set -l plan_args
-        if test -r "$SPACEWRIGHT_CONFIG_ROOT/config.v3.json"; and not contains -- "$mode" solo wide tall
+        if not contains -- "$mode" solo wide tall
             set preview_options $argv[2..-1]
+        end
+        __spacewright_validate_layout_options $preview_options; or exit $status
+        if contains -- --recover-unresponsive-yabai $preview_options
+            echo 'spacewright: --recover-unresponsive-yabai requires mode auto' >&2
+            exit 2
+        end
+        if test -r "$SPACEWRIGHT_CONFIG_ROOT/config.v3.json"; and not contains -- "$mode" solo wide tall
             set -l activation (__spacewright_shortcut_setup "workspace:$workspace_id" $preview_options)
             or begin
                 set -q activation[1]; and printf '%s\n' $activation
@@ -262,10 +280,8 @@ switch "$command_name"
             echo "spacewright: no configured variant for $workspace_id $mode" >&2
             exit 1
         end
-        set -l output_args
-        contains -- --json $preview_options; and set output_args --json
         command node "$package_root/configurator/mode-transition.mjs" workspace "$workspace_id" "$mode" \
-            $controller_args $output_args \
+            $controller_args $preview_options \
             "--label=$workspace_label · $mode" \
             "--package-root=$package_root" \
             "--config-root=$SPACEWRIGHT_CONFIG_ROOT" \

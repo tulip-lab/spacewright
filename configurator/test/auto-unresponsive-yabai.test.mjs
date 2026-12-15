@@ -11,7 +11,7 @@ import { describeDisplays, starterV3, topologyKey } from '../lib/config-v3.mjs';
 const exec = promisify(execFile);
 const repo = fileURLToPath(new URL('../../', import.meta.url));
 
-async function fixture(t, { secondWorkspace = false, cancelAfterArming = false } = {}) {
+async function fixture(t, { secondWorkspace = false, optionalSecond = false, cancelAfterArming = false } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'spacewright-auto-recovery-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const packageRoot = join(root, 'package');
@@ -56,6 +56,7 @@ async function fixture(t, { secondWorkspace = false, cancelAfterArming = false }
     config.apps.other = { name: 'Other', match: { appNames: ['Other'] } };
     config.workspaces.second = { ...structuredClone(config.workspaces.coding), name: 'Second', spaceLabel: 'second' };
     config.workspaces.second.windows.editor.app = 'other';
+    if (optionalSecond) config.workspaces.second.windows.editor.required = false;
     config.workspaces.second.configurations.tall = {
       ...config.workspaces.second.configurations.tall, command: 'spacewright_second_tall', spaceLabel: 'second_tall'
     };
@@ -75,6 +76,13 @@ async function fixture(t, { secondWorkspace = false, cancelAfterArming = false }
 const fs = require('fs');
 const { join } = require('path');
 const data = JSON.parse(fs.readFileSync(process.env.TEST_RECOVERY_STATE));
+if (data.interruptWithMissionControl && fs.existsSync(process.env.TEST_RECOVERY_MUTATIONS)) {
+  const runs = join(process.env.SPACEWRIGHT_STATE_ROOT, 'runs');
+  if (fs.readdirSync(runs).filter(name => name.endsWith('.json')).some(name =>
+    JSON.parse(fs.readFileSync(join(runs, name))).steps.some(step => step.workspaceId === 'coding' && step.status === 'completed'))) {
+    data.desktop.status = 'mission_control_active';
+  }
+}
 data.desktop.spaces = data.spaces.map(space => ({
   uuid: space.uuid, displayUuid: data.displays.find(display => display.index === space.display).uuid, type: 0
 }));
@@ -85,6 +93,12 @@ const restartIntentExists = () => fs.existsSync(runs) && fs.readdirSync(runs).fi
 if (data.extraNativeSpace || (data.changeAtCommandGate && restartIntentExists())) {
   data.desktop.spaces.push({ uuid: 'NEW', displayUuid: 'TALL', type: 0 });
 }
+const desktopFlag = process.env.TEST_RECOVERY_STATE + '.mission-control-observed';
+if (data.desktop.status === 'mission_control_active' && data.dismissMissionControl && process.argv.includes('--desktop-state')) {
+  if (fs.existsSync(desktopFlag)) data.desktop.status = 'ready';
+  else fs.writeFileSync(desktopFlag, '1');
+}
+if (data.dismissMissionControl && fs.existsSync(desktopFlag) && !process.argv.includes('--desktop-state')) data.desktop.status = 'ready';
 if (process.argv.includes('--desktop-state')) console.log(JSON.stringify(data.desktop));
 else console.log(JSON.stringify({ desktop: data.desktop, displays: data.displays,
   windows: data.windows.map(w => ({ id: w.id, pid: w.pid, frame: w.frame })) }));
@@ -158,6 +172,11 @@ if (args[1] === 'query') {
     for (const space of data.spaces) space.label = '';
   } else if (args[1] === 'space' && args[3] === '--label') {
     data.spaces.find(space => space.index === Number(args[2])).label = args[4];
+  } else if (args[1] === 'space' && args[2] === '--focus') {
+    if (!data.ineffectiveFocus) data.spaces.forEach(space => {
+      space['has-focus'] = space.index === Number(args[3]);
+      space['is-visible'] = space['has-focus'];
+    });
   } else if (args[1] === 'window' && args[3] === '--grid') {
     const [rows, columns, x, y, w, h] = args[4].split(':').map(Number);
     const frame = data.displays[0].frame;
@@ -165,6 +184,9 @@ if (args[1] === 'query') {
       x: frame.x + x * frame.w / columns, y: frame.y + y * frame.h / rows,
       w: w * frame.w / columns, h: h * frame.h / rows
     };
+    if (args[2] === '10' && data.dropSecondAx) Object.assign(data.windows[1], {
+      'has-ax-reference': false, 'can-move': false, 'can-resize': false
+    });
   } else {
     console.error('unexpected fake yabai command: ' + args.join(' '));
     process.exit(91);
@@ -273,6 +295,57 @@ test('the normal Auto shortcut resumes a partially completed layout without rest
   const commands = await f.mutations();
   assert.deepEqual(commands.filter(args => args[3] === '--grid').map(args => args[2]), ['10', '11']);
   assert.equal(commands.some(args => args[0] === '--restart-service'), false);
+});
+
+for (const dismiss of [false, true]) test(`Auto ${dismiss ? 'resumes' : 'stops'} after Mission Control interrupts two workspaces`, async t => {
+  const f = await fixture(t, { secondWorkspace: true });
+  Object.assign(f.state, { interruptWithMissionControl: true, dismissMissionControl: dismiss });
+  await f.save();
+  const result = await f.run('mode', 'auto').catch(error => JSON.parse(error.stdout));
+  const journal = await f.read(result.journal);
+  assert.equal(result.status, dismiss ? 'completed' : 'failed', result.error);
+  assert.equal(journal.layoutOutcome, dismiss ? 'verified' : 'partial');
+  assert.equal(journal.interruptions[0].status, dismiss ? 'resumed' : 'stopped');
+  assert.equal(result.progress.confirmed.placement[0].app, 'Code');
+  if (!dismiss) {
+    assert.equal(result.errorCode, 'SPACEWRIGHT_MISSION_CONTROL_ACTIVE');
+    assert.ok(result.progress.pending.some(item => item.windowId === 11 && item.app === 'Other'));
+  }
+  const commands = await f.mutations();
+  assert.deepEqual(commands.filter(args => args[3] === '--grid').map(args => args[2]), dismiss ? ['10', '11'] : ['10']);
+  assert.equal(commands.some(args => args[0] === '--restart-service'), false);
+});
+
+test('acknowledged Space focus is reported separately from confirmed placement', async t => {
+  const f = await fixture(t);
+  Object.assign(f.state.spaces[0], { 'has-focus': false, 'is-visible': false });
+  Object.assign(f.state.spaces[1], { 'has-focus': true, 'is-visible': true });
+  f.state.ineffectiveFocus = true;
+  await f.save();
+  const result = await f.run('workspace', 'coding').catch(error => JSON.parse(error.stdout));
+  assert.equal(result.status, 'failed');
+  assert.equal(result.layoutOutcome, 'partial');
+  assert.equal(result.errorCode, 'SPACEWRIGHT_FOCUS_PENDING');
+  assert.match(result.error, /expected coding_tall, observed personal/);
+  assert.deepEqual(result.progress.confirmed.placement.map(item => item.windowId), [10]);
+  const focus = result.progress.unconfirmed.find(item => item.type === 'workspace_focus');
+  assert.equal(focus.exitCode, 0);
+  assert.equal(focus.focus.actual.label, 'personal');
+  assert.ok(result.progress.pending.some(item => item.type === 'focus_workspace'));
+});
+
+for (const optionalSecond of [false, true]) test(`Auto explains Accessibility loss for a ${optionalSecond ? 'safe optional' : 'required'} window`, async t => {
+  const f = await fixture(t, { secondWorkspace: true, optionalSecond });
+  f.state.dropSecondAx = true;
+  await f.save();
+  const result = await f.run('mode', 'auto').catch(error => JSON.parse(error.stdout));
+  assert.equal(result.status, optionalSecond ? 'completed' : 'failed', result.error);
+  assert.equal(result.layoutOutcome, optionalSecond ? 'verified_with_skips' : 'partial');
+  const change = optionalSecond ? result.windowChanges[0] : result.windowChange;
+  assert.equal(change.app, 'Other');
+  assert.equal(change.windowId, 11);
+  assert.equal(change.reason, 'ax_unavailable');
+  assert.deepEqual((await f.mutations()).filter(args => args[3] === '--grid').map(args => args[2]), ['10']);
 });
 
 test('the recovery checkpoint distinguishes a rejected command from an issued restart with an unknown result', { concurrency: true }, async t => {

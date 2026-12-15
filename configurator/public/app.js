@@ -225,7 +225,7 @@ function planPreview(result) {
     return `<li>${escapeHtml(reason)}${context ? ` · ${escapeHtml(context)}` : ''}</li>`;
   }).join('');
   const recovery = plan.optionalAxRecovery
-    ? '<p>May restart yabai once and restore Space labels if observation cannot recover the listed windows.</p>' : '';
+    ? '<p>The listed windows need an Accessibility reference. SpaceWright will try to recover it by observing their Spaces.</p>' : '';
   return `<section class="comparison-summary ${comparison.converged ? 'converged' : ''}"><div><p class="kicker">Dry run · no desktop changes</p><h3>${comparison.counts.blocker} blockers · ${comparison.counts.change} changes · ${comparison.counts.warning} warnings</h3><p>${comparison.converged ? '✓ Converged.' : plan.executable ? 'Ready to apply.' : 'Blocked.'} Plan ${escapeHtml(plan.planId)} · ${escapeHtml(plan.target.mode || plan.target.id)}.</p>${recovery}${blockers ? `<ul class="errors">${blockers}</ul>` : ''}</div></section>${adaptiveRows}<div class="change-summary"><strong>${plan.actions.length ? 'Planned changes' : 'No changes required'}</strong>${actionRows ? `<ol>${actionRows}</ol>` : ''}${commandRows ? `<details><summary>Exact commands</summary><ol>${commandRows}</ol></details>` : ''}</div>`;
 }
 

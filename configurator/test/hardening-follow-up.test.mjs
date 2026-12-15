@@ -954,6 +954,11 @@ test('optional Calendar can be observed in a different managed Space on the same
   assert.equal(observation.spaceUuid, 'CONTROL');
   assert.equal(observation.returnDisplaySpaceUuid, 'CALENDAR');
   assert.equal(observation.returnSpaceUuid, 'S');
+  desired.labelOwners = { control: ['control'], calendar: ['calendar'] };
+  const source = value.spaces.find(space => space.uuid === 'CONTROL');
+  source.label = 'constructor';
+  assert.deepEqual(preparationsFor(normalizeSnapshot(value, machine), desired), []);
+  source.label = 'control';
   value.windows.push({ ...value.windows.at(-1), id: 21 });
   assert.deepEqual(preparationsFor(normalizeSnapshot(value, machine), desired), []);
 });

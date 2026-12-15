@@ -6,7 +6,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { YABAI_MUTATION_TIMEOUT_EXIT, acquireExecution, runBounded, sleep, verifyLease, processIdentity,assertExecutionAllowed } from './lib/execution-coordinator.mjs';
-import { YABAI_QUERY_TIMEOUT_EXIT, desktopStateError, discoverFocusState, discoverState, readDesktopStatus, waitForDesktopReady } from './lib/discovery.mjs';
+import { MISSION_CONTROL_ACTIVE, MISSION_CONTROL_EXIT, YABAI_QUERY_TIMEOUT_EXIT, desktopStateError, discoverFocusState, discoverState, readDesktopStatus, waitForDesktopReady } from './lib/discovery.mjs';
 import { executePinnedWorkspace, executePinnedCleanup, executePinnedOrder, executePinnedFocus, confirmDesktopMutation, confirmPendingMutation } from './lib/pinned-executor.mjs';
 import { durableJson, journalMutation, operationRoot } from './lib/operation-journal.mjs';
 import { readJson } from './lib/execution-coordinator.mjs';
@@ -243,4 +243,4 @@ try {
       || s.non_empty_title && !current.title || s.title_include && !String(current.title || '').includes(s.title_include)
       || s.title_exclude && String(current.title || '').includes(s.title_exclude) || s.role && current.role !== s.role || s.subrole && current.subrole !== s.subrole) throw new Error(`planned window ${executable} precondition changed; replan required`);
   } else throw new Error('unknown execution coordination action');
-} catch (error) { process.stderr.write(`SpaceWright: ${error.message}\n`); process.exitCode = error.code === 'SPACEWRIGHT_ADAPTIVE_MINIMUM' ? ADAPTIVE_MINIMUM_EXIT : error.code === 'SPACEWRIGHT_AX_UNAVAILABLE' ? AX_UNAVAILABLE_EXIT : error.code === 'SPACEWRIGHT_YABAI_MUTATION_TIMEOUT' ? YABAI_MUTATION_TIMEOUT_EXIT : error.code === 'SPACEWRIGHT_YABAI_QUERY_TIMEOUT' ? YABAI_QUERY_TIMEOUT_EXIT : error.code === WINDOWS_CHANGED ? WINDOWS_CHANGED_EXIT : error.code === 'SPACEWRIGHT_CANCELLED' ? 130 : error.code === 'SPACEWRIGHT_TIMEOUT' ? 124 : 1; }
+} catch (error) { process.stderr.write(`SpaceWright: ${error.message}\n`); process.exitCode = error.code === 'SPACEWRIGHT_ADAPTIVE_MINIMUM' ? ADAPTIVE_MINIMUM_EXIT : error.code === 'SPACEWRIGHT_AX_UNAVAILABLE' ? AX_UNAVAILABLE_EXIT : error.code === 'SPACEWRIGHT_YABAI_MUTATION_TIMEOUT' ? YABAI_MUTATION_TIMEOUT_EXIT : error.code === 'SPACEWRIGHT_YABAI_QUERY_TIMEOUT' ? YABAI_QUERY_TIMEOUT_EXIT : error.code === MISSION_CONTROL_ACTIVE ? MISSION_CONTROL_EXIT : error.code === WINDOWS_CHANGED ? WINDOWS_CHANGED_EXIT : error.code === 'SPACEWRIGHT_CANCELLED' ? 130 : error.code === 'SPACEWRIGHT_TIMEOUT' ? 124 : 1; }
