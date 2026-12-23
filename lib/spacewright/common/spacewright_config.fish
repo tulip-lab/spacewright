@@ -58,7 +58,7 @@ function spacewright_config_effective --description "Merge package defaults with
         jq . "$SPACEWRIGHT_EXECUTION_CONFIG"
         return $status
     end
-    if test -e "$SPACEWRIGHT_CONFIG_ROOT/.configuration-write"
+    if test -e "$SPACEWRIGHT_CONFIG_ROOT/.configuration-write"; or test -L "$SPACEWRIGHT_CONFIG_ROOT/.configuration-write"
         echo '[WARN] configuration save is incomplete or in progress' >&2
         return 1
     end
@@ -105,19 +105,32 @@ function spacewright_config_status --description "Report configuration source an
         jq -n --arg source (spacewright_config_user_file) '{version:1, source:$source, compiled_runtime:null, current:true}'
         return 0
     end
+    if command -q node
+        command node "$SPACEWRIGHT_PACKAGE_ROOT/configurator/cli.mjs" status "$source_file" "$runtime_file" "--state-root=$SPACEWRIGHT_STATE_ROOT"
+        return $status
+    end
+
+    # Without Node only the v2 cache can be checked locally. Never certify v3
+    # without its current hardware, topology and machine context.
     set -l source_hash (__spacewright_config_sha256 "$source_file")
     set -l compiled_hash (jq -r '.generated.source_sha256 // empty' "$runtime_file" 2>/dev/null)
-    set -l format_version (jq -r '.generated.format_version // empty' "$runtime_file" 2>/dev/null)
-    set -l compiler_version (jq -r '.generated.compiler_version // empty' "$runtime_file" 2>/dev/null)
     set -l generation_id (jq -r '.generated.generation_id // empty' "$runtime_file" 2>/dev/null)
     set -l current false
-    if test -n "$source_hash"; and test "$source_hash" = "$compiled_hash"; and test "$format_version" = 2; and test "$compiler_version" = 6
-        set current true
-    end
-    if test "$source_version" = 3
-        set -l candidate (command node "$SPACEWRIGHT_PACKAGE_ROOT/configurator/cli.mjs" compile "$source_file" "--state-root=$SPACEWRIGHT_STATE_ROOT")
-        if test $status -ne 0; or test (printf '%s\n' "$candidate" | jq -r '.generated.generation_id // empty') != "$generation_id"
-            set current false
+    set -l state stale
+    if test -e "$SPACEWRIGHT_CONFIG_ROOT/.configuration-write"; or test -L "$SPACEWRIGHT_CONFIG_ROOT/.configuration-write"
+        set state incomplete
+    else if not test -f "$runtime_file"
+        set state missing
+    else if test "$source_version" = 3
+        set state unavailable
+    else if test -n "$source_hash"; and test "$source_hash" = "$compiled_hash"
+        set -l body (jq -cj 'del(.generated)' "$runtime_file" 2>/dev/null | command shasum -a 256 | string split ' ')[1]
+        set -l generation (jq -cj '.generated | {format_version,compiler_version,source_version,source_sha256,context_sha256,runtime_sha256}' "$runtime_file" 2>/dev/null | command shasum -a 256 | string sub -l 24)
+        if test "$generation" = "$generation_id"; and jq -e --arg body "$body" '.generated | .format_version == 2 and .compiler_version == 6 and .source_version == 2 and .runtime_sha256 == $body' "$runtime_file" >/dev/null
+            set current true
+            set state current
+        else
+            set state corrupt
         end
     end
     jq -n \
@@ -126,9 +139,10 @@ function spacewright_config_status --description "Report configuration source an
         --arg source_hash "$source_hash" \
         --arg compiled_hash "$compiled_hash" \
         --arg generation_id "$generation_id" \
+        --arg status "$state" \
         --argjson current "$current" \
         --argjson source_version "$source_version" \
-        '{version:$source_version, source:$source, compiled_runtime:$runtime, source_sha256:$source_hash, compiled_source_sha256:$compiled_hash, generation_id:$generation_id, current:$current}'
+        '{version:$source_version, source:$source, compiled_runtime:$runtime, source_sha256:$source_hash, compiled_source_sha256:$compiled_hash, generation_id:$generation_id, status:$status, current:$current}'
     test "$current" = true
 end
 

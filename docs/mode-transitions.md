@@ -30,6 +30,8 @@ post-shortcut cleanup hook is not appended after the verified local plan.
   deadline.
 - `spacewright mode-cancel` stops the active transition and
   `spacewright mode-status` reports its latest persisted state.
+  Use `spacewright mode-cancel --dry-run` to see `wouldCancel` and the active
+  run ID without sending a cancellation request.
 - `spacewright transition-history` returns the recent guarded transitions as
   JSON. The state root retains at most 100 entries under
   `transition-history/`, including duration, warnings, skipped/unavailable app

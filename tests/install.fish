@@ -209,6 +209,33 @@ fish --no-config "$package_root/scripts/install.fish" \
     --prefix "$install_root" \
     --fish-config-root "$fish_root" \
     --bin-root "$bin_root" \
+    --version "$development_version" --stage-only >/dev/null
+or exit 55
+test -f "$install_root/releases/$development_version/SOURCE_DIGEST"
+or exit 56
+set -l staged "$install_root/releases/$development_version"
+jq -e '.version == 1 and (.dependencies | length) == 64 and (.nativeHelpers | length) == 64' "$staged/INSTALL_MANIFEST.json" >/dev/null
+or exit 58
+for target in node_modules/yaml/package.json bin/spacewright-banner
+    command cp -p "$staged/$target" "$test_root/backup"
+    or exit 59
+    printf 'modified' >> "$staged/$target"
+    fish --no-config "$package_root/scripts/install.fish" --source-root "$package_root" --prefix "$install_root" \
+        --fish-config-root "$fish_root" --bin-root "$bin_root" --version "$development_version" >/dev/null 2>&1
+    and exit 60
+    test (readlink "$install_root/current") = "$previous_target"
+    or exit 61
+    command mv "$test_root/backup" "$staged/$target"
+    or exit 62
+end
+test (readlink "$install_root/current") = "$previous_target"
+or exit 57
+
+fish --no-config "$package_root/scripts/install.fish" \
+    --source-root "$package_root" \
+    --prefix "$install_root" \
+    --fish-config-root "$fish_root" \
+    --bin-root "$bin_root" \
     --version "$development_version" >/dev/null
 or exit 22
 test ("$bin_root/spacewright" version) = "$development_version"

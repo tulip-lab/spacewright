@@ -39,6 +39,8 @@ ln -s (command -s shasum) "$no_node_bin/shasum"
 set -gx PATH "$no_node_bin"
 spacewright_config_effective | "$no_node_bin/jq" -e '.source_version == 2' >/dev/null
 or exit 23
+spacewright_config_status | "$no_node_bin/jq" -e '.current and .status == "current"' >/dev/null
+or exit 61
 set -gx PATH $original_path
 
 set -l selector_plan '{"windows":[{"app_names":["Code"],"selector":{"movable":true,"visible":true,"non_empty_title":true,"title_include":"Project","title_exclude":"Ignore"}}]}'

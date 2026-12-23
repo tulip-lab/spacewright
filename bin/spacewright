@@ -247,7 +247,12 @@ switch "$command_name"
             "--config-root=$SPACEWRIGHT_CONFIG_ROOT" \
             "--state-root=$SPACEWRIGHT_STATE_ROOT"
     case mode-cancel
-        command node "$package_root/configurator/mode-transition.mjs" cancel \
+        argparse dry-run json -- $argv
+        or exit 2
+        test (count $argv) -eq 0; or exit 2
+        set -l preview
+        set -q _flag_dry_run; and set preview --dry-run
+        command node "$package_root/configurator/mode-transition.mjs" cancel $preview \
             "--package-root=$package_root" \
             "--state-root=$SPACEWRIGHT_STATE_ROOT"
     case mode-status
@@ -471,7 +476,7 @@ switch "$command_name"
             '  mode solo|wide|tall      deliberately switch display and workspace with progress feedback' \
             '  workspace ID [MODE]      arrange one workspace; v3 resolves configuration automatically' \
             '  setup COMMAND            detect, show, confirm, activate, or report the current display setup' \
-            '  mode-cancel              cancel the active mode transition' \
+            '  mode-cancel [--dry-run]  cancel the active mode transition' \
             '  mode-status              show the latest mode transition state' \
             '  transition-history       show recent mode and workspace transitions' \
             '  display PROFILE [--dry-run] apply a closed display profile' \

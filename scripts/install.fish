@@ -1,7 +1,8 @@
 #!/usr/bin/env fish
 
-argparse 'prefix=' 'fish-config-root=' 'bin-root=' 'source-root=' 'version=' dry-run -- $argv
+argparse 'prefix=' 'fish-config-root=' 'bin-root=' 'source-root=' 'version=' 'upgrade-config=' 'rollback=' 'v2-mode=' recover stage-only dry-run -- $argv
 or exit 2
+test (count $argv) -eq 0; or exit 2
 
 set -l script_file (path resolve (status filename))
 set -l package_root (path dirname (path dirname $script_file))
@@ -45,8 +46,33 @@ set -l current_link "$prefix/current"
 set -l bootstrap_link "$fish_config_root/conf.d/spacewright.fish"
 set -l cli_link "$bin_root/spacewright"
 set -l install_marker "$prefix/.spacewright-install-root"
+set -l action install
+set -l selector
+set -l paired_actions
+set -q _flag_upgrade_config; and set -a paired_actions upgrade
+set -q _flag_rollback; and set -a paired_actions rollback
+set -q _flag_recover; and set -a paired_actions recover
+if test (count $paired_actions) -gt 1; or begin; set -q paired_actions[1]; and set -q _flag_stage_only; end
+    echo 'spacewright install: choose one of --upgrade-config, --rollback, --recover or --stage-only' >&2
+    exit 2
+end
+set -l manager "$package_root/scripts/install-transaction.mjs"
+if set -q paired_actions[1]
+    set action $paired_actions[1]
+    switch $action
+        case upgrade
+            set selector "$_flag_upgrade_config"
+        case rollback
+            set selector "$_flag_rollback"
+    end
+    exec node "$manager" "$action" "$prefix" "$bootstrap_link" "$cli_link" "$package_version" "$selector" "$_flag_v2_mode" "$_flag_dry_run"
+end
 
 if set -q _flag_dry_run
+    if set -q _flag_stage_only
+        printf 'release=%s\n' "$release_root"
+        exit 0
+    end
     printf 'release=%s\ncurrent=%s\nfish_bootstrap=%s\ncli=%s\n' "$release_root" "$current_link" "$bootstrap_link" "$cli_link"
     exit 0
 end
@@ -56,8 +82,8 @@ if test -L "$prefix"; or begin; test -e "$prefix"; and not test -d "$prefix"; en
     exit 1
 end
 if test -d "$prefix"
-    if test -e "$install_marker"
-        if not test -f "$install_marker"; or test (string trim < "$install_marker") != spacewright-install-root-v1
+    if test -e "$install_marker"; or test -L "$install_marker"
+        if test -L "$install_marker"; or not test -f "$install_marker"; or test (string trim < "$install_marker") != spacewright-install-root-v1
             echo "spacewright install: refusing unrecognized install prefix: $prefix" >&2
             exit 1
         end
@@ -69,6 +95,10 @@ end
 
 if test -e "$current_link"; and not test -L "$current_link"
     echo "spacewright install: refusing to replace non-symlink $current_link" >&2
+    exit 1
+end
+if test -L "$prefix/releases"
+    echo "spacewright install: refusing unmanaged releases symlink: $prefix/releases" >&2
     exit 1
 end
 
@@ -103,32 +133,32 @@ for required in lib config schemas conf.d bin configurator helpers package.json 
     end
 end
 
-set -l source_items lib config schemas conf.d bin configurator helpers scripts package.json package-lock.json LICENSE README.md CHANGELOG.md SECURITY.md
 set -l digest_script "$package_root/scripts/install-source-digest.mjs"
-set -l source_digest (command node "$digest_script" "$source_root" "$source_root" $source_items)
+set -l source_items (command node "$digest_script" "$source_root" "$source_root" items)
+or exit 1
+set -l source_digest (command node "$digest_script" "$source_root" "$source_root")
 or exit 1
 
 command mkdir -p "$prefix/releases" "$fish_config_root/conf.d" "$bin_root"
 or exit 1
-printf '%s\n' spacewright-install-root-v1 > "$install_marker"
+if not test -f "$install_marker"
+    printf '%s\n' spacewright-install-root-v1 > "$install_marker"
+    or exit 1
+end
 
-if test -e "$release_root"
-    if not test -f "$release_root/.spacewright-release"; or test (string trim < "$release_root/.spacewright-release") != "$package_version"
+if test -e "$release_root"; or test -L "$release_root"
+    if test -L "$release_root"; or not test -f "$release_root/.spacewright-release"; or test (string trim < "$release_root/.spacewright-release") != "$package_version"
         echo "spacewright install: refusing to reuse unrecognized release $release_root" >&2
         exit 1
     end
-    set -l installed_digest
-    if test -f "$release_root/SOURCE_DIGEST"
-        set installed_digest (string trim < "$release_root/SOURCE_DIGEST")
-    else
-        # Older installations did not store a digest. Compare their copied inputs.
-        set installed_digest (command node "$digest_script" "$release_root" "$source_root" $source_items)
-        or exit 1
-    end
+    set -l installed_digest (command node "$digest_script" "$release_root" "$source_root")
+    or exit 1
     if test "$installed_digest" != "$source_digest"
         echo "spacewright install: $package_version already exists with different source content; select a new immutable version" >&2
         exit 1
     end
+    command node "$digest_script" "$release_root" "$source_root" verify
+    or exit 1
 else
     set -l staging_root "$prefix/.staging-$fish_pid-$package_version"
     command rm -rf "$staging_root"
@@ -165,7 +195,7 @@ else
         end
     end
 
-    set -l staged_digest (command node "$digest_script" "$staging_root" "$source_root" $source_items)
+    set -l staged_digest (command node "$digest_script" "$staging_root" "$source_root")
     if test "$staged_digest" != "$source_digest"
         echo 'spacewright install: source changed while copying; retry from a stable source' >&2
         command rm -rf "$staging_root"
@@ -209,6 +239,12 @@ else
         end
     end
     printf '%s\n' "$package_version" > "$staging_root/.spacewright-release"
+    command node "$digest_script" "$staging_root" "$source_root" manifest > "$staging_root/INSTALL_MANIFEST.json"
+    and command node "$digest_script" "$staging_root" "$source_root" verify
+    or begin
+        command rm -rf "$staging_root"
+        exit 1
+    end
     # rename refuses an already-published directory instead of nesting staging inside it.
     command node -e 'require("node:fs").renameSync(process.argv[1], process.argv[2])' -- "$staging_root" "$release_root"
     or begin
@@ -217,13 +253,8 @@ else
     end
 end
 
-command ln -sfn "$release_root" "$current_link"
-or exit 1
-
-command ln -sfn "$current_link/conf.d/spacewright.fish" "$bootstrap_link"
-or exit 1
-
-command ln -sfn "$current_link/bin/spacewright" "$cli_link"
-or exit 1
-
-printf 'installed SpaceWright %s\npackage=%s\nbootstrap=%s\ncli=%s\n' "$package_version" "$release_root" "$bootstrap_link" "$cli_link"
+if set -q _flag_stage_only
+    printf 'staged SpaceWright %s\npackage=%s\n' "$package_version" "$release_root"
+    exit 0
+end
+exec node "$manager" activate "$prefix" "$bootstrap_link" "$cli_link" "$package_version"

@@ -2,12 +2,11 @@
 
 import { readFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
-import { createHash } from 'node:crypto';
 import { basename, dirname, join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
-import { CONFIG_COMPILER_VERSION, compileSkhd, compileV2, migrateV1, starterConfig, validateV2 } from './lib/config-v2.mjs';
+import { compileSkhd, compileV2, migrateV1, starterConfig, validateV2 } from './lib/config-v2.mjs';
 import { compileSkhdV3, compileV3, migrateV2ToV3, resolveV3, starterV3, validateV3 } from './lib/config-v3.mjs';
-import { atomicText, generationDocument, stableRead, withConfigurationWrite } from './lib/config-store.mjs';
+import { assertConfigurationReadable, atomicText, generationDocument, hash, stableRead, verifyRuntimeDocument, withConfigurationWrite } from './lib/config-store.mjs';
 import { detectMacHardware } from './lib/hardware-detection.mjs';
 
 import { discoverDisplays } from './lib/discovery.mjs';
@@ -60,7 +59,7 @@ function validateCompileOptions() {
     if (value === true || !value) throw new Error(`--${key} requires a value (--${key}=value)`);
   }
   const positional = process.argv.slice(3).filter(value => !value.startsWith('--'));
-  if (positional.length !== (['compile-to', 'diff'].includes(command) ? 2 : 1)) throw new Error(`${command} requires input${['compile-to', 'diff'].includes(command) ? ' and output' : ''} paths`);
+  if (positional.length !== (['compile-to', 'diff', 'status'].includes(command) ? 2 : 1)) throw new Error(`${command} requires input${['compile-to', 'diff', 'status'].includes(command) ? ' and output' : ''} paths`);
 }
 
 async function readCompiledDocument({ownedWrite = false} = {}) {
@@ -69,7 +68,7 @@ async function readCompiledDocument({ownedWrite = false} = {}) {
   const activePath = () => join(dirname(resolve(file)), existsSync(join(dirname(resolve(file)), 'config.v3.json')) ? 'config.v3.json' : 'config.v2.json');
   const selected = activePath();
   const namedVersion = {'config.v2.json':2, 'config.v3.json':3}[basename(file)];
-  if (namedVersion && ['compile-to', 'diff'].includes(command) && selected !== resolve(file)) throw new Error('active configuration changed before compilation');
+  if (namedVersion && ['compile-to', 'diff', 'status'].includes(command) && selected !== resolve(file)) throw new Error('active configuration changed before compilation');
   const loaded = await stableRead(file, machinePath, {ownedWrite});
   if (namedVersion && loaded.config.version !== namedVersion) throw new Error('active configuration version does not match its filename');
   const resolution = loaded.config.version === 3 ? await resolutionContext(loaded.config, loaded.machine) : null;
@@ -77,6 +76,40 @@ async function readCompiledDocument({ownedWrite = false} = {}) {
   const after = await stableRead(file, machinePath, {ownedWrite});
   if (selected !== activePath() || after.source !== loaded.source || JSON.stringify(after.machine) !== JSON.stringify(loaded.machine)) throw new Error('configuration generation changed during compilation');
   return document;
+}
+
+async function runtimeStatus(output) {
+  const report = { version: basename(file) === 'config.v3.json' ? 3 : 2,
+    source: file, compiled_runtime: output, source_sha256: '', compiled_source_sha256: '', generation_id: '' };
+  const result = (status, reason) => ({ ...report, current: status === 'current', status, reason });
+  const root = dirname(resolve(file));
+  try {
+    await assertConfigurationReadable(root);
+    report.source_sha256 = hash(await readFile(file, 'utf8'));
+    const before = await readFile(output, 'utf8').catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+      return null;
+    });
+    if (before === null) return result('missing', 'runtime_missing');
+    let actual;
+    try { actual = JSON.parse(before); }
+    catch { return result('corrupt', 'invalid_runtime_json'); }
+    const { generated, ...body } = actual ?? {};
+    report.compiled_source_sha256 = generated?.source_sha256 || '';
+    report.generation_id = generated?.generation_id || '';
+    if (!generated || hash(body) !== generated.runtime_sha256) return result('corrupt', 'runtime_body_digest_mismatch');
+    const expected = await readCompiledDocument();
+    if (report.source_sha256 !== expected.generated.source_sha256 || before !== await readFile(output, 'utf8')) {
+      return result('stale', 'generation_changed');
+    }
+    await assertConfigurationReadable(root);
+    const verified = verifyRuntimeDocument(actual, expected);
+    return verified.ok ? result('current', null) : result('stale', verified.detail);
+  } catch (error) {
+    try { await assertConfigurationReadable(root); }
+    catch { return result('incomplete', 'configuration_write_in_progress'); }
+    return result('unavailable', error.message);
+  }
 }
 
 async function diffDocument(output, document) {
@@ -95,7 +128,7 @@ async function diffDocument(output, document) {
 }
 
 try {
-  if (['compile', 'effective', 'compile-to', 'diff'].includes(command)) validateCompileOptions();
+  if (['compile', 'effective', 'compile-to', 'diff', 'status'].includes(command)) validateCompileOptions();
   if (command === 'starter') process.stdout.write(`${JSON.stringify(starterConfig(), null, 2)}\n`);
   else if (command === 'starter-v3') process.stdout.write(`${JSON.stringify(starterV3(), null, 2)}\n`);
   else if (command === 'validate') {
@@ -119,8 +152,17 @@ try {
         const document = await readCompiledDocument({ownedWrite:true});
         transaction.beginWrite();
         await atomicText(output, `${JSON.stringify(document,null,2)}\n`);
+        if (flags['repair-incomplete-save']) {
+          const verified = verifyRuntimeDocument(await load(output), await readCompiledDocument({ownedWrite:true}));
+          if (!verified.ok) throw new Error(verified.detail);
+        }
       }, {repair:flags['repair-incomplete-save'] === true, trackWrites:true});
     }
+  }
+  else if (command === 'status') {
+    const report = await runtimeStatus(process.argv[4]);
+    process.stdout.write(JSON.stringify(report) + '\n');
+    if (!report.current) process.exitCode = 1;
   }
   else if (command === 'diff') await diffDocument(process.argv[4], await readCompiledDocument());
   else if (command === 'migrate-v1') process.stdout.write(`${JSON.stringify(migrateV1(await load(file)), null, 2)}\n`);

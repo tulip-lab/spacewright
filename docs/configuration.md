@@ -26,12 +26,11 @@ Every successful save also atomically produces:
 $SPACEWRIGHT_CONFIG_ROOT/generated/runtime.json
 ```
 
-The generated document records the SHA-256 of the canonical portable source.
-Fish uses it only while that digest matches the active `config.v3.json` or
-`config.v2.json`, so it never
-silently runs a stale plan. Normal workspace commands therefore do not require
-Node.js after configuration has been compiled. `spacewright config-compile`
-performs the same compilation without opening the Web Configurator.
+The generated document records the SHA-256 of the exact portable source bytes.
+Fish can read a current v2 cache without Node.js. The v3 resolver and public
+workspace execution commands require Node.js 20 or newer.
+`spacewright config-compile` performs the same compilation without opening
+the Web Configurator.
 
 Generated metadata includes the runtime format, compiler version, source
 configuration version, source digest, and deterministic generation id. A
@@ -134,7 +133,14 @@ Both portable schemas accept `settings.cleanupEmptySpaces`. Its default
 `managed` policy removes only safe empty `sandbox_solo`, `sandbox_wide`, and
 `sandbox_tall` Spaces during mode/profile reconciliation. `all` additionally
 allows safe empty unlabeled Spaces to be removed, while `none` disables the
-step. Workspace-only runs never perform global cleanup.
+global step. Workspace-only runs never perform global cleanup.
+
+Local cleanup is independent of this setting. Even with `none`, a run can
+remove the empty Space of an inactive workspace in its scope or an empty
+Space for another mode of that workspace. For example, applying Coding in
+Solo can remove an unused `coding_wide` Space. The planner retains occupied
+Spaces and the last Space on each display. Use `--dry-run --json` to review
+the planned `remove_empty_space` actions.
 
 `settings.tallTopPercent` (35–65, default 50) provides one adjustment point
 for vertically divided tall layouts. During compilation, regions wholly above
@@ -323,7 +329,14 @@ spacewright verify coding wide
 spacewright capture captured_coding wide
 ```
 
-`config-status` reports source and runtime freshness as JSON. `config-diff`
+`config-status` reports source and runtime freshness as JSON. For v2 and v3,
+`current` is true only when the check succeeds. The `status` field distinguishes
+`current`, `missing`, `corrupt`, `stale`, `incomplete` (an unfinished write), and
+`unavailable` (verification could not complete). With Node.js the check compares
+the stored runtime body and metadata against a fresh compilation. Without Node.js
+the v2 fallback checks the stored generation, source and body digests locally.
+
+`config-diff`
 compiles a temporary candidate and compares it with the saved runtime without
 changing either file. `config-explain` resolves a logical workspace and mode
 to its normalized read-only execution plan. `inspect`, live `plan`, `verify`, and

@@ -112,3 +112,22 @@ test('setup CLI refuses to confirm a non-matching setup', async () => {
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test('Other Mac binds a single external screen on first confirmation and refuses ambiguous screens', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'spacewright-other-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const env = { ...process.env, SPACEWRIGHT_CONFIG_ROOT: root, SPACEWRIGHT_STATE_ROOT: join(root, 'state') };
+  const snapshot = join(root, 'displays.json');
+  const confirm = () => execFileAsync(new URL('../../bin/spacewright', import.meta.url).pathname,
+    ['setup', 'confirm', 'other', 'default', '--model=MacStudio1,1', '--snapshot=' + snapshot, '--dry-run'], { env });
+  const example = JSON.parse(await readFile(new URL('../../examples/config-v3.json', import.meta.url)));
+  for (const config of [starterV3(), example]) {
+    await writeFile(join(root, 'config.v3.json'), JSON.stringify(config));
+    const displays = [{ index: 1, uuid: 'D1', frame: { x: 0, y: 0, w: 1920, h: 1080 }, 'is-built-in': false }];
+    await writeFile(snapshot, JSON.stringify({ displays }));
+    assert.deepEqual(JSON.parse((await confirm()).stdout).displayBindings, { wide: 'D1' });
+    displays.push({ ...displays[0], index: 2, uuid: 'D2' });
+    await writeFile(snapshot, JSON.stringify({ displays }));
+    await assert.rejects(confirm(), /ambiguous/);
+  }
+});

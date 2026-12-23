@@ -680,3 +680,72 @@ for(const failure of ['runtime-write','runtime-readback','late-source'])test(`SW
   assert.equal(result.status,500);assert.equal(existsSync(join(f.configRoot,'.configuration-write')),true);
   await assert.rejects(stableRead(join(f.configRoot,'config.v3.json'),join(f.stateRoot,'machine.json')),/incomplete or in progress/);
 });
+
+test('repair preserves the original guard through concurrent attempts, errors and process death', async t => {
+  const f = await fixture(t);
+  const guard = join(f.configRoot, '.configuration-write');
+  const generated = join(f.configRoot, 'generated');
+  const run = (...args) => exec(join(repo, 'bin/spacewright'), ['config-compile', ...args], { env: f.env });
+  const repair = () => run('--repair-incomplete-save');
+  await writeFile(generated, 'block runtime output');
+  await assert.rejects(run());
+  await rm(generated);
+  const { lstat } = await import('node:fs/promises');
+  const initial = await lstat(guard);
+  await writeFile(join(f.stateRoot, 'machine.json'), '{');
+  await assert.rejects(repair());
+  assert.equal((await lstat(guard)).ino, initial.ino);
+  await writeFile(join(f.stateRoot, 'machine.json'), '{}');
+  await assert.rejects(run('--dry-run'), /incomplete/);
+  const module = new URL('../lib/config-store.mjs', import.meta.url).href;
+  const worker = spawn(process.execPath, ['--input-type=module', '-e', `
+    import {withConfigurationWrite} from '${module}';
+    import {writeFile} from 'node:fs/promises';
+    await withConfigurationWrite(process.env.SPACEWRIGHT_CONFIG_ROOT, async () => {
+      await writeFile(process.env.REVIEW_ROOT+'/repair-held','');
+      setInterval(()=>{},1000);
+      await new Promise(()=>{});
+    }, { repair:true, trackWrites:true });
+  `], { env: f.env });
+  const stopped = new Promise(resolve => worker.once('exit', resolve));
+  try {
+    await waitFor(join(f.root, 'repair-held'));
+    await assert.rejects(repair(), /exclusive configuration repair lock|still active/);
+    await assert.rejects(run('--dry-run'), /incomplete/);
+  } finally { worker.kill('SIGKILL'); await stopped; }
+  assert.equal((await lstat(guard)).ino, initial.ino);
+  await repair();
+  assert.equal(existsSync(guard), false);
+  await run('--dry-run');
+});
+
+for (const version of [2, 3]) test('config-status validates the stored v' + version + ' runtime body and write guard', async t => {
+  const f = await fixture(t);
+  const run = (...args) => exec(join(repo, 'bin/spacewright'), args, { env: f.env });
+  if (version === 3) {
+    await writeFile(join(f.configRoot, 'config.v3.json'), JSON.stringify(starterV3()));
+    await run('setup', 'confirm', 'mac_mini', 'single_wide');
+  }
+  const check = async expected => {
+    const result = await run('config-status').catch(error => error);
+    const value = JSON.parse(result.stdout);
+    assert.equal(value.status, expected, JSON.stringify(value));
+    assert.equal(value.current, expected === 'current');
+    assert.equal(result.code || 0, value.current ? 0 : 1);
+  };
+  const runtime = join(f.configRoot, 'generated/runtime.json');
+  await rm(runtime, { force: true });
+  await check('missing');
+  await run('config-compile');
+  await check('current');
+  const doc = JSON.parse(await readFile(runtime));
+  await writeFile(runtime, JSON.stringify({ ...doc, workspaces: {} }));
+  await check('corrupt');
+  await writeFile(runtime, '{');
+  await check('corrupt');
+  await writeFile(runtime, JSON.stringify({ ...doc, generated: { ...doc.generated, generation_id: 'old' } }));
+  await check('stale');
+  await writeFile(runtime, JSON.stringify(doc));
+  await withConfigurationWrite(f.configRoot, () => check('incomplete'));
+  await check('current');
+});

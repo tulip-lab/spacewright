@@ -133,7 +133,12 @@ export async function acquireExecution(stateRoot, requestedOwner = {}, { replace
     if (JSON.stringify(current) !== JSON.stringify(existing)) continue;
     const stale = `${root}.stale-${owner.token}`;
     try { await rename(root, stale); await rm(stale, { recursive: true, force: true }); }
-    catch (error) { if (error.code !== 'ENOENT') throw error; }
+    catch (error) {
+      if (error.code === 'EPERM' && existing?.controller === 'package-transition' && existing.packagePrefix) {
+        throw new Error('package transition interrupted; run scripts/install.fish --recover with the same installation paths');
+      }
+      if (error.code !== 'ENOENT') throw error;
+    }
   }
   throw new Error('could not acquire execution lock');
 }

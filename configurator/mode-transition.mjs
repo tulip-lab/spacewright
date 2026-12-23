@@ -355,10 +355,13 @@ export async function runTransition({
   }
 }
 
-export async function cancelTransition(stateRoot) {
+export async function cancelTransition(stateRoot, { dryRun = false } = {}) {
   const lockRoot = join(stateRoot, 'execution.lock');
   const owner = await readJson(join(lockRoot, 'owner.json'));
-  if (!owner || await processOwnerKind(owner.pid) !== 'mode-transition') return { status: 'idle' };
+  const active = Boolean(owner && await processOwnerKind(owner.pid) === 'mode-transition');
+  if (dryRun) return { dryRun: true, mutates: false, wouldCancel: active,
+    status: active ? 'running' : 'idle', ...(active && { runId: owner.runId, mode: owner.mode }) };
+  if (!active) return { status: 'idle' };
   const transitionRoot = join(stateRoot, 'mode-transition');
   await writeFile(join(transitionRoot, 'cancel'), owner.runId, { mode: 0o600 });
   return { status: 'cancelling', runId: owner.runId, mode: owner.mode };
@@ -434,7 +437,9 @@ async function main() {
     });
     report(result);
   } else if (action === 'cancel') {
-    const result = await cancelTransition(stateRoot);
+    if (process.argv.slice(3).some(arg => !['--dry-run', '--json'].includes(arg)
+      && !/^--(state-root|package-root|config-root)=.+/.test(arg))) throw new Error('invalid cancel option');
+    const result = await cancelTransition(stateRoot, { dryRun: process.argv.includes('--dry-run') });
     process.stdout.write(`${JSON.stringify(result)}\n`);
   } else if (action === 'status') {
     process.stdout.write(`${JSON.stringify(await transitionStatus(stateRoot), null, 2)}\n`);

@@ -37,31 +37,7 @@ if set -q _flag_dry_run
     exit 0
 end
 
-if test -L "$bootstrap_link"
-    set -l bootstrap_target (readlink "$bootstrap_link")
-    if string match -q "$prefix/*" -- "$bootstrap_target"
-        command rm "$bootstrap_link"
-    else
-        echo "spacewright uninstall: preserving unmanaged symlink $bootstrap_link" >&2
-    end
-end
-
-if test -L "$cli_link"
-    set -l cli_target (readlink "$cli_link")
-    if string match -q "$prefix/*" -- "$cli_target"
-        command rm "$cli_link"
-    else
-        echo "spacewright uninstall: preserving unmanaged symlink $cli_link" >&2
-    end
-end
-
-if set -q _flag_keep_packages
-    test -L "$prefix/current"; and command rm "$prefix/current"
-else if test -e "$prefix/.spacewright-install-root"; and test (string trim < "$prefix/.spacewright-install-root") = spacewright-install-root-v1
-    command rm -rf "$prefix"
-else if test -e "$prefix"
-    echo "spacewright uninstall: refusing to remove unrecognized prefix $prefix" >&2
-    exit 1
-end
-
-echo "uninstalled SpaceWright; user configuration was preserved"
+set -l script_file (path resolve (status filename))
+set -l keep
+set -q _flag_keep_packages; and set keep --keep-packages
+exec node (path dirname "$script_file")/install-transaction.mjs uninstall "$prefix" "$bootstrap_link" "$cli_link" "$keep"
