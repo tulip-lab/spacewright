@@ -368,6 +368,26 @@
           }
         },
         "workspaceConfigurations": { "type": "object", "propertyNames": { "$ref": "#/$defs/id" }, "additionalProperties": { "$ref": "#/$defs/id" } },
+        "workspaceSizeOverrides": {
+          "type": "object",
+          "propertyNames": { "$ref": "#/$defs/id" },
+          "additionalProperties": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 16,
+            "items": {
+              "type": "object",
+              "required": ["configuration"],
+              "minProperties": 2,
+              "properties": {
+                "configuration": { "$ref": "#/$defs/id" },
+                "maxWidth": { "type": "integer", "minimum": 1 },
+                "maxHeight": { "type": "integer", "minimum": 1 }
+              },
+              "additionalProperties": false
+            }
+          }
+        },
         "displayConfig": { "type": "object" },
         "focusWorkspace": { "$ref": "#/$defs/id" },
         "cleanup": { "type": "array", "items": { "type": "string" } },

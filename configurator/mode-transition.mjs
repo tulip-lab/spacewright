@@ -49,12 +49,13 @@ async function processOwnerKind(pid) {
   } catch { return false; }
 }
 
-function modeCommand(mode) {
-  return `"$SPACEWRIGHT_TRANSITION_PACKAGE_ROOT/bin/spacewright" apply ${mode} --mode-transition --verified-marker --json`;
+function modeCommand(mode, recoverUnresponsive) {
+  const options = recoverUnresponsive ? '--recover-unresponsive-yabai' : '--mode-transition';
+  return `"$SPACEWRIGHT_TRANSITION_PACKAGE_ROOT/bin/spacewright" apply ${mode} ${options} --verified-marker --json $argv`;
 }
 
 function workspaceCommand(workspace, mode, expected = '') {
-  return `source "$SPACEWRIGHT_TRANSITION_PACKAGE_ROOT/conf.d/spacewright.fish"; or exit 1; "$SPACEWRIGHT_TRANSITION_PACKAGE_ROOT/bin/spacewright" apply ${workspace} ${mode} --verified-marker --json ${expected}`;
+  return `source "$SPACEWRIGHT_TRANSITION_PACKAGE_ROOT/conf.d/spacewright.fish"; or exit 1; "$SPACEWRIGHT_TRANSITION_PACKAGE_ROOT/bin/spacewright" apply ${workspace} ${mode} --verified-marker --json ${expected} $argv`;
 }
 
 async function focusedSpaceLabel() {
@@ -153,7 +154,9 @@ export async function runTransition({
   stateRoot,
   timeoutMs = configuredTimeoutMs(),
   fishExecutable = process.env.SPACEWRIGHT_TRANSITION_FISH || 'fish',
-  command = modeCommand(mode),
+  recoverUnresponsive = false,
+  layoutOptions = [],
+  command = modeCommand(mode, recoverUnresponsive),
   bannerExecutable,
   sourceSpaceLabel,
   scope = 'mode',
@@ -163,7 +166,9 @@ export async function runTransition({
   hardwareContext,
   json = false,
 } = {}) {
-  if (!VALID_MODES.has(mode)) throw new Error(`invalid mode: ${mode}`);
+  if (!VALID_MODES.has(mode) && !(mode === 'auto' && scope === 'mode' && recoverUnresponsive)) {
+    throw new Error(`invalid mode: ${mode}`);
+  }
   await mkdir(stateRoot, { recursive: true, mode: 0o700 });
 
   const resolvedTargetLabel = targetLabel || `${mode[0].toUpperCase()}${mode.slice(1)}`;
@@ -293,7 +298,7 @@ export async function runTransition({
     const transitionSourceLabel = sourceSpaceLabel === undefined ? await focusedSpaceLabel() : sourceSpaceLabel;
     sourceLabel = transitionSourceLabel;
     await updateState({ sourceSpaceLabel: transitionSourceLabel });
-    const exitCode = await runBounded(fishExecutable, ['--no-config', '-c', command], {
+    const exitCode = await runBounded(fishExecutable, ['--no-config', '-c', command, '--', ...layoutOptions], {
       graceMs:2500, deadline: now + timeoutMs, signal: cancellation.signal,
       env: { ...process.env, ...lock.lease.env, SPACEWRIGHT_CONFIG_ROOT: configRoot, SPACEWRIGHT_STATE_ROOT: stateRoot,
         SPACEWRIGHT_TRANSITION_PACKAGE_ROOT: packageRoot, SPACEWRIGHT_TRANSITION_RUN_ID: runId, SPACEWRIGHT_SOURCE_SPACE_LABEL: transitionSourceLabel },
@@ -311,14 +316,15 @@ export async function runTransition({
     let status = 'failed';
     let message = exitCode.code === 0 ? 'Transition finished without a verification marker'
       : `Transition failed${exitCode.code === null ? ` (${exitCode.signal})` : ` with status ${exitCode.code}`}`;
-    const failure = result?.error || diagnostics.errors.at(-1)?.replace(/^\[ERROR\]\s*/, '');
+    const failure = result?.error || result?.reason?.message || diagnostics.errors.at(-1)?.replace(/^\[ERROR\]\s*/, '');
     if (exitCode.code !== 0 && failure) message = failure.slice(0, 240);
     if (requestedReason === 'replaced') { status = 'replaced'; message = 'A newer mode request took over'; }
     else if (requestedReason === 'cancelled' || exitCode.code === 130) { status = 'cancelled'; message = 'Transition cancelled'; }
     else if (requestedReason === 'timed_out' || exitCode.code === 124) {
       status = 'timed_out';
       message = failure?.slice(0, 240) || `Stopped after ${Math.ceil(timeoutMs / 1000)} seconds`;
-    }
+    } else if (exitCode.code === 75 && result?.status === 'stale') status = 'stale';
+    if (status === 'failed' && result?.layoutOutcome === 'partial') message = `Partly applied · ${message}`;
     const layoutIssues = Array.isArray(result?.layoutIssues) ? result.layoutIssues : [];
     if (!requestedReason && exitCode.code === 0 && verified) {
       status = 'completed';
@@ -331,10 +337,10 @@ export async function runTransition({
     }
     const execution = result?.runId ? { runId: result.runId, phase: result.phase, timingsMs: result.timingsMs } : undefined;
     const reason = status === 'completed' ? undefined
-      : { code: result?.errorCode || status, message: failure || message, phase: result?.phase };
+      : { code: result?.reason?.code || result?.errorCode || status, message: failure || message, phase: result?.phase };
 
     const finishedAt = new Date().toISOString();
-    await updateState({ status, phase: message, layoutIssues, layoutOutcome: result?.layoutOutcome, execution, reason, finishedAt, durationMs: Math.max(0, new Date(finishedAt).getTime() - now) });
+    await updateState({ status, phase: message, layoutIssues, layoutOutcome: result?.layoutOutcome, progress: result?.progress, execution, reason, finishedAt, durationMs: Math.max(0, new Date(finishedAt).getTime() - now) });
     return { status, runId, mode, exitCode: exitCode.code, result, reason };
   } catch (error) {
     rememberDiagnostic(diagnostics.errors, error.message);
@@ -411,10 +417,21 @@ async function main() {
   const expected = currentSetup ? `--expected-setup=${currentSetup} --expected-hardware-profile=${hardwareProfileId}${topologyOption}` : '';
   const hardwareContext = currentSetup ? await resolveHardwareContext({ stateRoot, configRoot, setupId: currentSetup, hardwareProfileId }) : undefined;
 
+  const layoutOptions = process.argv.slice(action === 'run' ? 4 : 5).filter(arg =>
+    ['--no-reconcile', '--recover-optional-ax'].includes(arg) || /^--(?:expected-plan-id|expected-config-digest|expected-snapshot-id|timeout-seconds)=/.test(arg));
+  const timeout = layoutOptions.findLast(arg => arg.startsWith('--timeout-seconds='))?.slice('--timeout-seconds='.length);
+  const timeoutMs = timeout === undefined ? undefined : Number(timeout) * 1000;
+  if (timeoutMs !== undefined && (!Number.isFinite(timeoutMs) || timeoutMs <= 0)) {
+    throw new Error('--timeout-seconds must be a positive number');
+  }
   if (action === 'run') {
     const mode = firstTarget;
-    const result = await runTransition({ mode, packageRoot, configRoot, stateRoot, json,
-      ...(currentSetup ? { command: `"$SPACEWRIGHT_TRANSITION_PACKAGE_ROOT/bin/spacewright" apply ${mode} ${expected} --verified-marker --json`,
+    const recoverUnresponsive = process.argv.includes('--recover-unresponsive-yabai');
+    if (recoverUnresponsive !== (mode === 'auto') || (recoverUnresponsive && currentSetup)) {
+      throw new Error('unresponsive yabai recovery requires Auto and explicit opt-in');
+    }
+    const result = await runTransition({ mode, packageRoot, configRoot, stateRoot, json, recoverUnresponsive, layoutOptions, timeoutMs,
+      ...(recoverUnresponsive ? { sourceSpaceLabel: '' } : currentSetup ? { command: `"$SPACEWRIGHT_TRANSITION_PACKAGE_ROOT/bin/spacewright" apply ${mode} ${expected} --verified-marker --json $argv`,
         targetKey: `setup:${setupIdentity}`, hardwareContext } : {}) });
     report(result);
   } else if (action === 'workspace') {
@@ -428,6 +445,8 @@ async function main() {
       configRoot,
       stateRoot,
       command: workspaceCommand(workspace, mode, expected),
+      layoutOptions,
+      timeoutMs,
       hardwareContext,
       scope: 'workspace',
       workspace,

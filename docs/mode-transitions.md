@@ -168,10 +168,24 @@ and surface the latest attempt in `spacewright mode-status`. Add
 For a live `mode` or `workspace` run, `--json` returns one result on
 standard output. Warnings and error messages go to standard error.
 
+All three CLI entry points accept `--no-reconcile` and preview identifiers
+from `--dry-run --json`. Supply `--expected-plan-id=ID` and
+`--expected-config-digest=HASH` to pin the target plan and source. Use
+`--expected-snapshot-id=ID` on its own to require the same full desktop
+snapshot. An expired preview exits with status 75 and lists the changed
+identifiers before any desktop mutation.
+
+If a known optional window has lost its Accessibility reference in a managed
+Space, SpaceWright tries a bounded Space observation. To allow one guarded
+yabai restart if a single window still lacks its reference, use
+`spacewright workspace ID --recover-optional-ax` or
+`spacewright mode auto --recover-optional-ax`. Use `--dry-run` to inspect the
+candidate and possible restart without changing the desktop.
+
 The shortcut, direct `spacewright apply auto`, and Web Configurator's
 **Current display setup** preview use the same setup and recovery policy. The
-Web execution still requires the reviewed plan digest. If that plan exposes a
-guarded restart, the confirmation includes that recovery effect.
+Web execution still requires the reviewed plan digest. Optional windows that
+remain unavailable after observation are reported in the result.
 
 Auto checks display, Space and window membership together. Mixed observations
 block execution. Before the first change, Auto checks for two matching ready
@@ -181,6 +195,12 @@ detected, the session is locked, or the layout changes during execution, the
 run reports the reason. Mission Control detection uses the Dock or
 WindowManager compositor surface supported by the current macOS family.
 Dry-run shows the sampled status while leaving the desktop untouched.
+If Mission Control opens during layout, one reconciliation can resume after the
+overview closes and two samples confirm the same display layout. SpaceWright
+checks window identity, ownership, and current placement before running the
+remaining steps. The execution journal records confirmed placement separately
+from focus and lists pending or unconfirmed actions. A failed run with verified
+changes reports `layoutOutcome: partial`.
 
 Cleanup retains currently focused, visible and native fullscreen Spaces, as
 well as Spaces whose window occupancy cannot be confirmed. After a command

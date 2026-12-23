@@ -101,6 +101,7 @@ export function normalizeSnapshot(raw = {}, machine = {}) {
     snapshotId: digest(snapshotCore).slice(0, 20),
     capturedAt: raw.capturedAt || new Date().toISOString(),
     ...(raw.desktop && { desktop: raw.desktop }),
+    ...(raw.queryTimeouts?.length && { queryTimeouts: raw.queryTimeouts }),
     ...(raw.message ? { message: String(raw.message) } : {})
   };
 }
@@ -459,24 +460,29 @@ export function compareState(snapshot, desired, machine = {}, options = {}) {
         continue;
       }
       const unavailableDia = unavailableSupportWindows(snapshot, workspace, desiredWindow);
+      const unavailable = desiredWindow.required || unavailableDia.length ? [] : snapshot.windows.filter(window =>
+        desiredWindow.appNames.includes(window.app) && !window.ignoredDisplay && !window.hidden
+        && window.hasAxReference === false && window.frameVerified && !window.minimized && !window.sticky
+        && !window.nativeFullscreen && window.frame.w > 0 && window.frame.h > 0);
+      const outlookUnavailable = !selected.length && !desiredWindow.required && workspace.runner === 'primary_helper'
+        && desiredWindow.role === 'helper' && desiredWindow.appKey === 'outlook'
+        && (options.runningApps?.has('Microsoft Outlook')
+          || options.attemptedOptionalWindows?.has(`${workspace.workspaceId}:${desiredWindow.role}:refresh_app`)
+          || snapshot.windows.some(window => desiredWindow.appNames.includes(window.app) && !window.minimized && !window.sticky
+            && window.frameVerified && window.frame.w > 0 && window.frame.h > 0));
       if (unavailableDia.length) {
         addUnavailableDia(workspace, desiredWindow, unavailableDia, selected.length > 0);
-      } else if (!desiredWindow.required) {
-        const unavailable = snapshot.windows.filter(window => desiredWindow.appNames.includes(window.app)
-          && window.hasAxReference === false && window.frameVerified && !window.minimized && !window.sticky);
-        if (unavailable.length) drifts.push(drift('optional_windows_unavailable', 'warning', workspace,
-          { role: desiredWindow.role, windowIds: unavailable.map(window => window.id) }));
+      } else if (unavailable.length) {
+        drifts.push(drift('optional_windows_unavailable', 'warning', workspace, {
+          role: desiredWindow.role, windowIds: unavailable.map(window => window.id),
+          message: `${workspace.label}: ${desiredWindow.role} window is present but yabai has no accessibility reference`
+        }));
       }
       if (!selected.length) {
-        if (retained.length || unavailableDia.length) continue;
-        if(!desiredWindow.required && workspace.runner==='primary_helper' && desiredWindow.role==='helper' && desiredWindow.appKey==='outlook'
-          && (options.runningApps?.has('Microsoft Outlook')
-            || options.attemptedOptionalWindows?.has(`${workspace.workspaceId}:${desiredWindow.role}:refresh_app`)
-            || snapshot.windows.some(window=>desiredWindow.appNames.includes(window.app) && !window.minimized && !window.sticky
-              && window.frameVerified && window.frame.w>0 && window.frame.h>0))) {
-          drifts.push(drift('outlook_window_unavailable','warning',workspace,{role:desiredWindow.role,
-            message:'Microsoft Outlook has no window that yabai can control'}));
-        }
+        if (outlookUnavailable) drifts.push(drift('outlook_window_unavailable', 'warning', workspace, {
+          role: desiredWindow.role, message: 'Microsoft Outlook has no window that yabai can control'
+        }));
+        if (retained.length || unavailableDia.length || unavailable.length) continue;
         const rejectedReasons = [...new Set(match.rejected.flatMap(({ reasons }) => reasons))].sort();
         drifts.push(drift(desiredWindow.required ? 'required_window_missing' : 'optional_window_missing', desiredWindow.required ? 'blocker' : 'warning', workspace, {
           role: desiredWindow.role, appKey: desiredWindow.appKey,
@@ -776,10 +782,12 @@ export function buildExecutionPlan(snapshot, desired, comparison, options = {}) 
     attemptedOptionalWindows: options.attemptedOptionalWindows, runningApps: options.runningApps,
     displayBindings: comparison.displayBindings, displayWillChange: Boolean(orchestration.displayProfile)
   });
-  const optionalAxWindows = options.allowOptionalAxRecovery && desired.target.kind === 'mode'
+  const allowSingle = options.allowSingleAxRecovery === true;
+  const optionalAxWindows = (options.allowOptionalAxRecovery && desired.target.kind === 'mode' || allowSingle)
+    && ['mode', 'workspace'].includes(desired.target.kind)
     && !orchestration.displayProfile && orchestration.reconcile !== false
     && (desired.executionBudgets?.serviceRecovery ?? DEFAULT_BUDGETS.serviceRecovery) > 0
-    ? optionalAxRecoveryWindows(preparations, snapshot) : [];
+    ? optionalAxRecoveryWindows(preparations, snapshot, { allowSingle }) : [];
   const optionalAxRecovery = optionalAxWindows.length ? {
     type: 'restart_yabai', maxAttempts: 1, budget: 'serviceRecovery', windows: optionalAxWindows,
     sideEffects: ['restart_yabai', 'restore_space_labels_and_settings', 'rediscover_and_replan']
@@ -879,7 +887,7 @@ export function layoutIssues(comparison) {
     } else if (['optional_windows_unavailable', 'outlook_window_unavailable', 'window_match_ambiguous'].includes(drift.code)) {
       issue = { workspaceId: drift.workspaceId, kind: 'skipped', role: drift.role,
         message: drift.code === 'outlook_window_unavailable' ? `${drift.message}; Outlook was skipped`
-          : `${location}: ${drift.role} was ${drift.code === 'window_match_ambiguous' ? 'ambiguous' : 'partly or fully unavailable'}` };
+          : drift.message || `${location}: ${drift.role} was ${drift.code === 'window_match_ambiguous' ? 'ambiguous' : 'partly or fully unavailable'}` };
     }
     if (issue) {
       const windowIds = drift.windowIds || drift.candidateWindowIds || (drift.windowId ? [drift.windowId] : []);

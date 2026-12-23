@@ -6,7 +6,7 @@ import { geometryForSpace } from './grid-geometry.mjs';
 import { adaptiveArea, adaptivePlacementFrames, adaptiveResizeAnchor, clippedResizeAxes, observedResizeMinimum } from './adaptive-layout.mjs';
 import { describeOccupancyConflicts, framesWithinTolerance, layoutOccupants, occupancyConflicts, spaceRelocationConflicts, verifiedWindowFrame } from './layout-occupancy.mjs';
 import { adaptiveWindowIdentity } from './adaptive-observations.mjs';
-import { desktopStateError } from './discovery.mjs';
+import { desktopStateError, discoveryFailure } from './discovery.mjs';
 
 export async function confirmPendingMutation(verify, discover, {poll, check, delay=ms=>new Promise(resolve=>setTimeout(resolve,ms))}) {
   for(let attempt=0;attempt<5;attempt++) {
@@ -21,6 +21,7 @@ export async function confirmPendingMutation(verify, discover, {poll, check, del
 
 export function confirmDesktopMutation(verify, discover, options) {
   return confirmPendingMutation(async snapshot => {
+    if (snapshot.completeness !== 'complete' && snapshot.queryTimeouts?.length) throw discoveryFailure(snapshot);
     if (snapshot.completeness === 'complete') {
       const result = await verify(complete(snapshot));
       if (result) return result;
@@ -32,9 +33,7 @@ export function confirmDesktopMutation(verify, discover, options) {
 }
 
 function complete(snapshot) {
-  if(snapshot.completeness!=='complete')throw Object.assign(
-    new Error(snapshot.message || 'incomplete discovery; no mutation permitted'), { code: 'SPACEWRIGHT_DISCOVERY_INCOMPLETE' }
-  );
+  if (snapshot.completeness !== 'complete') throw discoveryFailure(snapshot);
   const age=Date.now()-new Date(snapshot.capturedAt).getTime();
   if(!Number.isFinite(age) || age<0 || age>15000)throw new Error('discovery expired; replan required');
   return snapshot;
@@ -47,13 +46,14 @@ export function validatePlanObjects(plan,snapshot,workspaceId) {
   const selected = plan.selectedWindows.filter(window => workspaceId === undefined || window.workspaceId === workspaceId);
   for(const expected of selected) {
     const matches = snapshot.windows.filter(w => w.id === expected.id);
-    if (matches.length !== 1) throw new Error('fixed object precondition changed; replan required');
+    if (matches.length !== 1) throw Object.assign(new Error(`fixed object precondition changed: ${expected.app} window ${expected.id} is missing or duplicated; replan required`), { code: matches.length ? undefined : WINDOWS_CHANGED });
     const [current] = matches;
-    if (!sameWindowIdentity(expected, current) || !selectorResult(current, {
+    const controlsUnavailable = current.hasAxReference === false && expected.workspaceId !== '__sandbox';
+    if (!sameWindowIdentity(expected, current) || controlsUnavailable || !selectorResult(current, {
       windowId: expected.id, appNames: [expected.app], selector: expected.selector
     }).matches) {
       const code = !current || sameWindowIdentity(expected, current) ? WINDOWS_CHANGED : undefined;
-      throw Object.assign(new Error('fixed object precondition changed; replan required'), { code });
+      throw Object.assign(new Error(`fixed object precondition changed: ${expected.app} window ${expected.id}: ${controlsUnavailable ? 'Accessibility reference became unavailable' : 'identity or window controls changed'}; replan required`), { code });
     }
   }
   return snapshot;
@@ -153,7 +153,12 @@ async function focusSpace(snapshot, anchor, type, mutate) {
     }
     const focused = resolveFocusAnchor(complete(after), anchor);
     if (!focused.focused || !focused.visible) {
-      throw Object.assign(new Error('Space focus did not settle'), { code: 'SPACEWRIGHT_FOCUS_PENDING' });
+      const actual = after.spaces.find(item => item.focused);
+      const name = item => item ? item.label || `Space ${item.index}` : 'no confirmed Space';
+      throw Object.assign(new Error(`Space focus did not settle: expected ${name(focused)}, observed ${name(actual)}`), {
+        code: 'SPACEWRIGHT_FOCUS_PENDING', focus: { expected: focusAnchor(after, focused), actual: actual ? focusAnchor(after, actual) : null,
+          targetVisible: focused.visible }
+      });
     }
     return true;
   });

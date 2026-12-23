@@ -281,6 +281,20 @@ export function selectHardwareProfile(config, machine = {}, hardware = {}) {
   return { id: candidates.length === 1 ? candidates[0] : null, source: candidates.length === 1 ? 'detected' : 'ambiguous', candidates, family };
 }
 
+export function resolveWorkspaceConfigurations(config, setup, displays = [], bindings = {}) {
+  return Object.fromEntries(setup.lanes.flatMap(lane => {
+    const display = displays.find(display => display.uuid === bindings[lane.role] && !display.ignored);
+    const { w, h } = display?.frame || {};
+    return lane.workspaceOrder.map(workspaceId => {
+      const configured = setup.workspaceConfigurations[workspaceId] || config.workspaces[workspaceId].defaultConfiguration;
+      const rules = setup.workspaceSizeOverrides?.[workspaceId];
+      const override = w > 0 && h > 0 && rules?.find(rule =>
+        (rule.maxWidth == null || w <= rule.maxWidth) && (rule.maxHeight == null || h <= rule.maxHeight));
+      return [workspaceId, override?.configuration || configured];
+    });
+  }));
+}
+
 export function resolveV3(config, { machine = {}, hardware = {}, snapshot = {}, setupId = null, requireConfirmation = true } = {}) {
   const validation = validateV3(config);
   if (!validation.valid) throw new Error(validation.errors.join('\n'));
@@ -301,7 +315,9 @@ export function resolveV3(config, { machine = {}, hardware = {}, snapshot = {}, 
   const displays = describeDisplays(snapshot, machine, { displayBindings });
   const bindingStatus = setupBindingStatus(config, selectedHardware.id, selectedSetup, snapshot, machine, displayBindings);
   if (requireConfirmation && !bindingStatus.ready) throw new Error(`display setup “${selectedSetup}” requires renewed role binding: ${bindingStatus.missingRoles.join(', ')}`);
+  const workspaceConfigurations = resolveWorkspaceConfigurations(config, config.hardwareProfiles[selectedHardware.id].setups[selectedSetup], displays, displayBindings);
   return {
+    workspaceConfigurations,
     hardwareProfileId: selectedHardware.id,
     setupId: selectedSetup,
     topologyKey: key,
@@ -310,7 +326,7 @@ export function resolveV3(config, { machine = {}, hardware = {}, snapshot = {}, 
     candidates,
     bindingStatus,
     source,
-    v2: projectSetupToV2(config, selectedHardware.id, selectedSetup)
+    v2: projectSetupToV2(config, selectedHardware.id, selectedSetup, workspaceConfigurations)
   };
 }
 
@@ -363,11 +379,12 @@ function resolveLayoutMinimums(layout, apps, nested = false) {
   return resolved;
 }
 
-export function projectSetupToV2(config, hardwareProfileId, setupId) {
+export function projectSetupToV2(config, hardwareProfileId, setupId, workspaceConfigurations) {
   const profile = config.hardwareProfiles?.[hardwareProfileId];
   const setup = profile?.setups?.[setupId];
   if (!setup) throw new Error(`unknown display setup “${hardwareProfileId}.${setupId}”`);
   const mode = setup.compatibilityMode;
+  const selected = workspaceConfigurations || resolveWorkspaceConfigurations(config, setup);
   const v2 = {
     version: 2,
     metadata: { name: `${config.metadata?.name || 'SpaceWright'} · ${profile.name} · ${setup.name}` },
@@ -391,9 +408,10 @@ export function projectSetupToV2(config, hardwareProfileId, setupId) {
   };
   for (const workspaceId of setup.lanes.flatMap((lane) => lane.workspaceOrder)) {
     const workspace = config.workspaces[workspaceId];
-    const configurationId = setup.workspaceConfigurations[workspaceId] || workspace.defaultConfiguration;
-    const configuration = workspace.configurations[configurationId];
-    const runtimeId = configuration.command || `spacewright_${workspaceId}_${configurationId}`;
+    const defaultId = setup.workspaceConfigurations[workspaceId] || workspace.defaultConfiguration;
+    const defaultConfig = workspace.configurations[defaultId];
+    const configuration = workspace.configurations[selected[workspaceId] || defaultId];
+    const runtimeId = defaultConfig.command || `spacewright_${workspaceId}_${defaultId}`;
     const projectedRuntime = configuration.runtime ? { ...clone(configuration.runtime), windows: clone(configurationWindows(workspace, configuration)) } : null;
     // v3 lanes own placement. A migrated variant's old displayRole must not
     // disagree with the planner or split single-display ordering into two lanes.
@@ -406,7 +424,7 @@ export function projectSetupToV2(config, hardwareProfileId, setupId) {
         [mode]: {
           layout: resolveLayoutMinimums(configuration.layout, config.apps),
           command: runtimeId,
-          spaceLabel: configuration.spaceLabel || `${workspace.spaceLabel}_${configurationId}`,
+          spaceLabel: defaultConfig.spaceLabel || `${workspace.spaceLabel}_${defaultId}`,
           ...(configuration.activation ? { activation: clone(configuration.activation) } : {}),
           ...(projectedRuntime ? { runtime: projectedRuntime } : {})
         }
@@ -417,7 +435,7 @@ export function projectSetupToV2(config, hardwareProfileId, setupId) {
     const assignments = {};
     for (const [workspaceId, assignment] of Object.entries(config.aiRouting.assignments || {})) {
       if (!v2.workspaces[workspaceId]) continue;
-      const configurationId = setup.workspaceConfigurations[workspaceId] || config.workspaces[workspaceId].defaultConfiguration;
+      const configurationId = selected[workspaceId];
       assignments[workspaceId] = {
         role: assignment.configurationRoleOverrides?.[configurationId] || assignment.role,
         provider: assignment.configurationOverrides?.[configurationId] || assignment.provider
@@ -457,7 +475,7 @@ export function validateV3(config) {
     for (const [setupId, setup] of Object.entries(profile.setups || {})) {
       const setupPath = `${path}.setups.${setupId}`;
       if (!idPattern.test(setupId)) errors.push(`${setupPath} has an invalid id`);
-      rejectUnknown(setup, new Set(['name', 'compatibilityMode', 'match', 'lanes', 'workspaceConfigurations', 'displayConfig', 'focusWorkspace', 'cleanup', 'contextualApps', 'postprocessors']), setupPath, errors);
+      rejectUnknown(setup, new Set(['name', 'compatibilityMode', 'match', 'lanes', 'workspaceConfigurations', 'workspaceSizeOverrides', 'displayConfig', 'focusWorkspace', 'cleanup', 'contextualApps', 'postprocessors']), setupPath, errors);
       rejectUnknown(setup.match, new Set(['displays', 'allowAdditionalDisplays']), `${setupPath}.match`, errors);
       if (!setup.name?.trim()) errors.push(`${setupPath}.name is required`);
       if (!MODES.has(setup.compatibilityMode)) errors.push(`${setupPath}.compatibilityMode must be solo, wide, or tall`);
@@ -486,6 +504,20 @@ export function validateV3(config) {
         const configurationId = setup.workspaceConfigurations?.[workspaceId] || workspace?.defaultConfiguration;
         if (!configurationId) errors.push(`${setupPath}.workspaceConfigurations.${workspaceId} is required because the workspace has no defaultConfiguration`);
         else if (!workspace?.configurations?.[configurationId]) errors.push(`${setupPath}.workspaceConfigurations.${workspaceId} references unknown configuration “${configurationId}”`);
+      }
+      for (const [workspaceId, rules] of Object.entries(setup.workspaceSizeOverrides || {})) {
+        const path = `${setupPath}.workspaceSizeOverrides.${workspaceId}`;
+        if (!placed.has(workspaceId)) errors.push(`${path} references a workspace outside this setup`);
+        for (const [index, rule] of rules.entries()) {
+          if (!config.workspaces?.[workspaceId]?.configurations?.[rule.configuration]) {
+            errors.push(`${path}[${index}] references unknown configuration “${rule.configuration}”`);
+          }
+          if (rules.slice(0, index).some(previous =>
+            (previous.maxWidth ?? Infinity) >= (rule.maxWidth ?? Infinity)
+            && (previous.maxHeight ?? Infinity) >= (rule.maxHeight ?? Infinity))) {
+            errors.push(`${path}[${index}] is hidden by an earlier size override`);
+          }
+        }
       }
       for (const workspaceId of Object.keys(setup.workspaceConfigurations || {})) if (!placed.has(workspaceId)) warnings.push(`${setupPath}.workspaceConfigurations.${workspaceId} is unused because the workspace is not placed`);
     }
@@ -548,6 +580,13 @@ export function validateV3(config) {
           for (const warning of result.warnings) {
             if (!/\.layout does not place optional window role "/.test(warning)) warnings.push(`${profileId}.${setupId}: ${warning}`);
           }
+          for (const [workspaceId, rules] of Object.entries(profile.setups[setupId].workspaceSizeOverrides || {})) {
+            const defaults = resolveWorkspaceConfigurations(config, profile.setups[setupId]);
+            for (const { configuration } of rules) {
+              const override = projectSetupToV2(config, profileId, setupId, { ...defaults, [workspaceId]: configuration });
+              for (const error of validateV2(override).errors) projectionErrors.push(`${profileId}.${setupId}.${workspaceId}.${configuration}: ${error}`);
+            }
+          }
           for (const workspaceId of Object.keys(projected.workspaces)) {
             const setup = profile.setups[setupId];
             const configurationId = setup.workspaceConfigurations[workspaceId] || config.workspaces[workspaceId].defaultConfiguration;
@@ -576,10 +615,7 @@ export function compileV3(config, resolution) {
   runtime.active_setup = resolved.setupId;
   runtime.topology_key = resolved.topologyKey;
   const setup = config.hardwareProfiles[resolved.hardwareProfileId].setups[resolved.setupId];
-  runtime.workspace_configurations = Object.fromEntries(setup.lanes.flatMap((lane) => lane.workspaceOrder).map((workspaceId) => [
-    workspaceId,
-    setup.workspaceConfigurations[workspaceId] || config.workspaces[workspaceId].defaultConfiguration
-  ]));
+  runtime.workspace_configurations = resolved.workspaceConfigurations || resolveWorkspaceConfigurations(config, setup);
   return runtime;
 }
 

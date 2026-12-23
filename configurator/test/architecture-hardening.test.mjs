@@ -200,8 +200,64 @@ test('auto mode retains its one replan after a transient preflight window disapp
   } finally { await f.close(); }
 });
 
-for (const observeRestoresAx of [false, true]) {
-  test(`Wide + Sidecar Auto ${observeRestoresAx ? 'leaves a single unavailable app to the existing skipped path' : 'recovers two optional apps before layout'}`, async () => {
+test('Auto, workspace and apply enforce reviewed arguments before any desktop mutation', async () => {
+  const f = await fixture(starterV3());
+  try {
+    f.env.SPACEWRIGHT_BANNER_DISABLE = '1';
+    await writeFile(join(f.directory, 'bin', 'sysctl'), '#!/bin/sh\necho Macmini9,1\n', { mode: 0o755 });
+    await writeFile(join(f.stateRoot, 'machine.json'), JSON.stringify({
+      version: 2, hardwareProfile: 'mac_mini', hardwareProfileConfirmed: true,
+      displayBindings: { wide: 'D' }, topologySelections: { 'external:wide': 'single_wide' }
+    }));
+    await f.setData(data => {
+      data.displays[0]['is-built-in'] = false;
+      data.spaces[0].label = 'coding_wide';
+      data.spaces[0]['has-focus'] = true;
+      data.windows[0].pid = process.pid;
+    });
+    for (const target of [['mode', 'auto'], ['workspace', 'coding'], ['apply', 'auto']]) {
+      for (const invalid of ['--no-reconclie', '--expected-config-digest', '--no-reconcile=false']) {
+        await assert.rejects(f.cli([...target, invalid]), /unsupported|requires a value|does not accept a value/);
+      }
+      const options = ['--no-reconcile', '--json'];
+      const { plan } = JSON.parse((await f.cli([...target, ...options, '--dry-run'])).stdout);
+      assert.equal(plan.recovery.automaticAttempts, 0);
+      assert.ok(plan.actions.length > 0);
+      for (const [kind, key] of [['plan-id', 'planId'], ['config-digest', 'configDigest'], ['snapshot-id', 'snapshotId']]) {
+        await assert.rejects(f.cli([...target, ...options, `--expected-${kind}=stale`]), error => {
+          const result = JSON.parse(error.stdout);
+          assert.equal(error.code, 75, JSON.stringify({ target, kind, reason: result.reason, stderr: error.stderr }));
+          assert.equal(result.status, 'stale');
+          assert.deepEqual(result.changed, [key]);
+          assert.equal(result.actual[key], plan[key]);
+          assert.equal(result.plan.recovery.automaticAttempts, 0);
+          assert.match(result.reason.message, /Preview expired/);
+          return true;
+        });
+      }
+      assert.deepEqual(await f.commands(), []);
+    }
+    const target = ['workspace', 'coding', '--json', '--no-reconcile'];
+    const { plan } = JSON.parse((await f.cli([...target, '--dry-run'])).stdout);
+    const result = JSON.parse((await f.cli([...target, `--expected-plan-id=${plan.planId}`,
+      `--expected-config-digest=${plan.configDigest}`, `--expected-snapshot-id=${plan.snapshotId}`])).stdout);
+    assert.equal(result.status, 'completed');
+    assert.ok((await f.commands()).some(args => args[3] === '--grid'));
+  } finally { await f.close(); }
+});
+
+for (const [app, observeRestoresAx, scope] of [
+  ['Calendar', false, 'auto'], ['Calendar', true, 'auto'], ['Reminders', false, 'auto'], ['Reminders', true, 'auto'],
+  ['Calendar', false, 'workspace'], ['Calendar', true, 'workspace'], ['Calendar', false, 'workspace_default'],
+  ['Calendar', false, 'auto_opt_in']
+]) {
+  const role = app.toLowerCase();
+  const mode = scope.startsWith('auto');
+  const explicit = ['workspace', 'auto_opt_in'].includes(scope);
+  const includeNotes = scope === 'auto';
+  const restart = !observeRestoresAx && (includeNotes || explicit);
+  const expectedCalendarSpace = restart || observeRestoresAx && !includeNotes ? 4 : 3;
+  test(`Wide + Sidecar with stranded ${app} verifies ${scope} (observation recovers AX: ${observeRestoresAx})`, async () => {
     const config = starterV3();
     for (const app of ['Notes', 'Calendar', 'Reminders', 'Terminal']) {
       config.apps[app.toLowerCase()] = { name: app, match: { appNames: [app] } };
@@ -215,7 +271,7 @@ for (const observeRestoresAx of [false, true]) {
       windows: { terminal: { app: 'terminal', required: true } },
       configurations: { ipad: { layout: { type: 'window', role: 'terminal' } } } };
     config.workspaces.calendar = { name: 'Calendar', spaceLabel: 'calendar', defaultConfiguration: 'ipad',
-      windows: { reminders: { app: 'reminders', required: true }, calendar: { app: 'calendar', required: false } },
+      windows: { reminders: { app: 'reminders', required: role !== 'reminders' }, calendar: { app: 'calendar', required: role !== 'calendar' } },
       configurations: { ipad: { layout: { type: 'canvas', regions: [
         { role: 'calendar', grid: '1:2:0:0:1:1' }, { role: 'reminders', grid: '1:2:1:0:1:1' }
       ] } } } };
@@ -232,7 +288,7 @@ for (const observeRestoresAx of [false, true]) {
       }));
       await f.setData(data => {
         data.axObservation = observeRestoresAx;
-        if (observeRestoresAx) data.axObservedApp = 'Notes';
+        if (observeRestoresAx) data.axObservedApp = includeNotes ? 'Notes' : app;
         data.resizeNeedsFocus = true;
         data.displays[0]['is-built-in'] = false;
         data.displays.push({ index: 2, uuid: 'IPAD', frame: { x: 1200, y: 0, w: 900, h: 700 } });
@@ -246,29 +302,37 @@ for (const observeRestoresAx of [false, true]) {
         editor.frame.x = 600;
         const missing = { title: '', role: '', 'has-ax-reference': false, 'can-move': false, 'can-resize': false };
         data.windows.push(
-          { ...editor, ...missing, id: 11, pid: process.pid, app: 'Notes', frame: { x: 0, y: 450, w: 600, h: 450 } },
-          { ...editor, ...missing, id: 12, pid: process.ppid, app: 'Calendar', space: 3, display: 2, frame: { x: 1200, y: 0, w: 450, h: 700 } },
-          { ...editor, id: 13, pid: 103, app: 'Reminders', space: 4, display: 2, frame: { x: 1650, y: 0, w: 450, h: 700 } },
+          ...(includeNotes ? [{ ...editor, ...missing, id: 11, pid: process.pid, app: 'Notes', frame: { x: 0, y: 450, w: 600, h: 450 } }] : []),
+          { ...editor, ...missing, id: 12, pid: process.ppid, app, space: 3, display: 2, frame: { x: 1200, y: 0, w: 450, h: 700 } },
+          { ...editor, id: 13, pid: 103, app: app === 'Calendar' ? 'Reminders' : 'Calendar', space: 4, display: 2, frame: { x: 1650, y: 0, w: 450, h: 700 } },
           { ...editor, id: 14, pid: 104, app: 'Terminal', space: 3, display: 2, frame: { x: 1200, y: 0, w: 900, h: 700 } }
         );
       });
-      const preview = JSON.parse((await f.cli(['mode', 'auto', '--dry-run', '--json'])).stdout);
-      assert.deepEqual(preview.plan.optionalAxRecovery?.windows.map(window => window.app).sort(), ['Calendar', 'Notes'],
-        JSON.stringify({ spaces: preview.plan.workspaces.map(w => [w.label, w.targetSpace?.uuid]), preparations: preview.plan.preparations }));
+      const args = [...(mode ? ['mode', 'auto'] : ['workspace', 'calendar']), ...(explicit ? ['--recover-optional-ax'] : []), '--json'];
+      const preview = JSON.parse((await f.cli([...args, '--dry-run'])).stdout);
+      assert.deepEqual((preview.plan.optionalAxRecovery?.windows || []).map(window => window.app).sort(),
+        includeNotes ? [app, 'Notes'].sort() : explicit ? [app] : []);
+      assert.ok(preview.plan.preparations.some(item => item.spaceUuid === 'CONTROL' && item.role === role));
+      assert.ok(preview.comparison.drifts.some(d => d.code === 'optional_windows_unavailable' && d.role === role));
+      assert.ok(!preview.comparison.drifts.some(d => d.code === 'optional_window_missing' && d.role === role));
       assert.deepEqual(await f.commands(), []);
-      const output = await f.cli(['mode', 'auto']);
-      const result = JSON.parse(output.stdout.replace(/\nSPACEWRIGHT_VERIFIED\n$/, ''));
+      const result = JSON.parse((await f.cli(args)).stdout);
       assert.equal(result.status, 'completed');
       assert.equal(result.verification.converged, true);
       const journal = JSON.parse(await readFile(result.journal, 'utf8'));
-      assert.equal(journal.serviceRecovery?.status, observeRestoresAx ? undefined : 'completed');
-      assert.equal((await f.commands()).filter(args => args[0] === '--restart-service').length, observeRestoresAx ? 0 : 1);
-      const notes = journal.after.windows.find(window => window.id === 11);
-      assert.equal(notes.space, 1);
-      assert.deepEqual(notes.frame, { x: 0, y: 0, w: 600, h: 900 });
-      assert.equal(journal.after.windows.find(window => window.id === 12).space, observeRestoresAx ? 3 : 4);
+      assert.equal(journal.serviceRecovery?.status, restart ? 'completed' : undefined);
+      assert.equal((await f.commands()).filter(args => args[0] === '--restart-service').length, restart ? 1 : 0);
+      if (includeNotes) {
+        const notes = journal.after.windows.find(window => window.id === 11);
+        assert.equal(notes.space, 1);
+        assert.deepEqual(notes.frame, { x: 0, y: 0, w: 600, h: 900 });
+      }
+      const recovered = journal.after.windows.find(window => window.id === 12);
+      assert.equal(recovered.space, expectedCalendarSpace);
+      if (expectedCalendarSpace === 4) assert.deepEqual(recovered.frame, { x: role === 'calendar' ? 1200 : 1650, y: 0, w: 450, h: 700 });
       assert.deepEqual(result.layoutIssues.filter(issue => issue.kind === 'skipped').map(issue => issue.role),
-        observeRestoresAx ? ['calendar'] : []);
+        expectedCalendarSpace === 3 ? [role] : []);
+      if (!mode) assert.ok(!(await f.commands()).some(args => args[1] === 'window' && ['10', '14'].includes(args[2])));
     } finally { await f.close(); }
   });
 }

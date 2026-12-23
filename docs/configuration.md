@@ -330,11 +330,14 @@ spacewright capture captured_coding wide
 ```
 
 `config-status` reports source and runtime freshness as JSON. For v2 and v3,
-`current` is true only when the check succeeds. The `status` field distinguishes
-`current`, `missing`, `corrupt`, `stale`, `incomplete` (an unfinished write), and
-`unavailable` (verification could not complete). With Node.js the check compares
-the stored runtime body and metadata against a fresh compilation. Without Node.js
-the v2 fallback checks the stored generation, source and body digests locally.
+`current` is true only when the check succeeds. With Node.js the check compares
+the stored runtime body and metadata against a fresh compilation. The `status`
+field distinguishes `generated_missing`, `generated_invalid`, `generated_outdated`,
+`source_changed`, `compiler_changed`, and `display_context_changed`. An unfinished
+write returns `incomplete`. Other errors report `source_invalid`, `source_unavailable`,
+or `display_context_unresolved`. Without Node.js the v2 fallback checks the stored
+generation, source and body digests locally. A v3 runtime requires Node.js to
+verify the current [display context](hardware-profiles.md).
 
 `config-diff`
 compiles a temporary candidate and compares it with the saved runtime without

@@ -102,8 +102,8 @@ function spacewright_config_status --description "Report configuration source an
         set source_file "$v3_file"
         set source_version 3
     else if not test -r "$v2_file"
-        jq -n --arg source (spacewright_config_user_file) '{version:1, source:$source, compiled_runtime:null, current:true}'
-        return 0
+        jq -n --arg source (spacewright_config_user_file) '{version:1, source:$source, compiled_runtime:null, current:true, status:"current"}'
+        return $status
     end
     if command -q node
         command node "$SPACEWRIGHT_PACKAGE_ROOT/configurator/cli.mjs" status "$source_file" "$runtime_file" "--state-root=$SPACEWRIGHT_STATE_ROOT"
@@ -116,13 +116,15 @@ function spacewright_config_status --description "Report configuration source an
     set -l compiled_hash (jq -r '.generated.source_sha256 // empty' "$runtime_file" 2>/dev/null)
     set -l generation_id (jq -r '.generated.generation_id // empty' "$runtime_file" 2>/dev/null)
     set -l current false
-    set -l state stale
+    set -l state source_changed
     if test -e "$SPACEWRIGHT_CONFIG_ROOT/.configuration-write"; or test -L "$SPACEWRIGHT_CONFIG_ROOT/.configuration-write"
         set state incomplete
     else if not test -f "$runtime_file"
-        set state missing
+        set state generated_missing
     else if test "$source_version" = 3
-        set state unavailable
+        set state display_context_unresolved
+    else if test -z "$compiled_hash"
+        set state generated_invalid
     else if test -n "$source_hash"; and test "$source_hash" = "$compiled_hash"
         set -l body (jq -cj 'del(.generated)' "$runtime_file" 2>/dev/null | command shasum -a 256 | string split ' ')[1]
         set -l generation (jq -cj '.generated | {format_version,compiler_version,source_version,source_sha256,context_sha256,runtime_sha256}' "$runtime_file" 2>/dev/null | command shasum -a 256 | string sub -l 24)
@@ -130,7 +132,7 @@ function spacewright_config_status --description "Report configuration source an
             set current true
             set state current
         else
-            set state corrupt
+            set state generated_invalid
         end
     end
     jq -n \

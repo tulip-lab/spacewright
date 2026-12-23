@@ -4,9 +4,9 @@ import { readFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
-import { compileSkhd, compileV2, migrateV1, starterConfig, validateV2 } from './lib/config-v2.mjs';
+import { compileSkhd, migrateV1, starterConfig, validateV2 } from './lib/config-v2.mjs';
 import { compileSkhdV3, compileV3, migrateV2ToV3, resolveV3, starterV3, validateV3 } from './lib/config-v3.mjs';
-import { assertConfigurationReadable, atomicText, generationDocument, hash, stableRead, verifyRuntimeDocument, withConfigurationWrite } from './lib/config-store.mjs';
+import { assertConfigurationReadable, atomicText, generationDocument, stableRead, verifyRuntimeDocument, withConfigurationWrite } from './lib/config-store.mjs';
 import { detectMacHardware } from './lib/hardware-detection.mjs';
 
 import { discoverDisplays } from './lib/discovery.mjs';
@@ -36,18 +36,8 @@ async function resolutionContext(config, machineOverride) {
   return { machine, hardware, snapshot, setupId: flags.setup || null };
 }
 
-async function compileConfig(config) {
-  if (config.version === 2) return compileV2(config);
-  if (config.version === 3) return compileV3(config, await resolutionContext(config));
-  throw new Error('configuration version must be 2 or 3');
-}
-
 function validateConfig(config) {
   return config?.version === 3 ? validateV3(config) : validateV2(config);
-}
-
-async function compiledDocument(config, source = `${JSON.stringify(config, null, 2)}\n`) {
-  return generationDocument(config, config.version === 3 ? await resolutionContext(config) : null, source);
 }
 
 function validateCompileOptions() {
@@ -70,46 +60,69 @@ async function readCompiledDocument({ownedWrite = false} = {}) {
   const namedVersion = {'config.v2.json':2, 'config.v3.json':3}[basename(file)];
   if (namedVersion && ['compile-to', 'diff', 'status'].includes(command) && selected !== resolve(file)) throw new Error('active configuration changed before compilation');
   const loaded = await stableRead(file, machinePath, {ownedWrite});
-  if (namedVersion && loaded.config.version !== namedVersion) throw new Error('active configuration version does not match its filename');
-  const resolution = loaded.config.version === 3 ? await resolutionContext(loaded.config, loaded.machine) : null;
-  const document = generationDocument(loaded.config, resolution, loaded.source);
+  if (namedVersion && loaded.config.version !== namedVersion) {
+    throw Object.assign(new Error('active configuration version does not match its filename'), { code: 'source_invalid' });
+  }
+  if (command === 'status') {
+    const validation = validateConfig(loaded.config);
+    if (!validation.valid) throw Object.assign(new Error(validation.errors.join('\n')), { code: 'source_invalid' });
+  }
+  let document;
+  try {
+    const resolution = loaded.config.version === 3 ? await resolutionContext(loaded.config, loaded.machine) : null;
+    document = generationDocument(loaded.config, resolution, loaded.source);
+  } catch (error) {
+    if (command === 'status' && loaded.config.version === 3) error.code = 'display_context_unresolved';
+    throw error;
+  }
   const after = await stableRead(file, machinePath, {ownedWrite});
   if (selected !== activePath() || after.source !== loaded.source || JSON.stringify(after.machine) !== JSON.stringify(loaded.machine)) throw new Error('configuration generation changed during compilation');
   return document;
 }
 
 async function runtimeStatus(output) {
-  const report = { version: basename(file) === 'config.v3.json' ? 3 : 2,
-    source: file, compiled_runtime: output, source_sha256: '', compiled_source_sha256: '', generation_id: '' };
-  const result = (status, reason) => ({ ...report, current: status === 'current', status, reason });
   const root = dirname(resolve(file));
+  let generated, generatedStatus, stored, candidate, issue;
   try {
     await assertConfigurationReadable(root);
-    report.source_sha256 = hash(await readFile(file, 'utf8'));
-    const before = await readFile(output, 'utf8').catch(error => {
-      if (error.code !== 'ENOENT') throw error;
-      return null;
-    });
-    if (before === null) return result('missing', 'runtime_missing');
-    let actual;
-    try { actual = JSON.parse(before); }
-    catch { return result('corrupt', 'invalid_runtime_json'); }
-    const { generated, ...body } = actual ?? {};
-    report.compiled_source_sha256 = generated?.source_sha256 || '';
-    report.generation_id = generated?.generation_id || '';
-    if (!generated || hash(body) !== generated.runtime_sha256) return result('corrupt', 'runtime_body_digest_mismatch');
-    const expected = await readCompiledDocument();
-    if (report.source_sha256 !== expected.generated.source_sha256 || before !== await readFile(output, 'utf8')) {
-      return result('stale', 'generation_changed');
+    try {
+      stored = await readFile(output, 'utf8');
+      generated = JSON.parse(stored);
+      if (!generated?.generated?.runtime_sha256 || !verifyRuntimeDocument(generated, generated).ok) {
+        generatedStatus = 'generated_invalid';
+      }
+    } catch (error) {
+      generatedStatus = error.code === 'ENOENT' ? 'generated_missing' : 'generated_invalid';
+    }
+    try { candidate = await readCompiledDocument(); }
+    catch (error) {
+      const codes = ['source_invalid', 'display_context_unresolved'];
+      issue = { code: error instanceof SyntaxError ? 'source_invalid' : codes.includes(error.code) ? error.code : 'source_unavailable',
+        message: error.message };
+    }
+    if (!generatedStatus && stored !== await readFile(output, 'utf8').catch(() => null)) {
+      generatedStatus = 'generated_outdated';
     }
     await assertConfigurationReadable(root);
-    const verified = verifyRuntimeDocument(actual, expected);
-    return verified.ok ? result('current', null) : result('stale', verified.detail);
   } catch (error) {
-    try { await assertConfigurationReadable(root); }
-    catch { return result('incomplete', 'configuration_write_in_progress'); }
-    return result('unavailable', error.message);
+    issue = { code: 'incomplete', message: error.message };
+    generated = candidate = undefined;
   }
+  const metadata = generated?.generated;
+  const live = candidate?.generated;
+  const status = issue?.code || generatedStatus
+    || (metadata.source_sha256 !== live.source_sha256 ? 'source_changed'
+      : metadata.format_version !== live.format_version || metadata.compiler_version !== live.compiler_version ? 'compiler_changed'
+        : metadata.context_sha256 !== live.context_sha256 ? 'display_context_changed'
+          : verifyRuntimeDocument(generated, candidate).ok ? 'current' : 'generated_outdated');
+  const context = runtime => runtime?.active_setup ? { setup: runtime.active_setup, hardwareProfile: runtime.active_hardware_profile,
+    workspaceConfigurations: runtime.workspace_configurations || {} } : null;
+  return {
+    version: Number(basename(file).match(/^config\.v([23])\.json$/)?.[1] || live?.source_version || metadata?.source_version) || null,
+    source: resolve(file), compiled_runtime: resolve(output), source_sha256: live?.source_sha256 || '',
+    compiled_source_sha256: metadata?.source_sha256 || '', generation_id: metadata?.generation_id || '',
+    current: status === 'current', status, issue, live: context(candidate), generated: context(generated)
+  };
 }
 
 async function diffDocument(output, document) {
@@ -160,9 +173,9 @@ try {
     }
   }
   else if (command === 'status') {
-    const report = await runtimeStatus(process.argv[4]);
-    process.stdout.write(JSON.stringify(report) + '\n');
-    if (!report.current) process.exitCode = 1;
+    const result = await runtimeStatus(process.argv[4]);
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    if (!result.current) process.exitCode = 1;
   }
   else if (command === 'diff') await diffDocument(process.argv[4], await readCompiledDocument());
   else if (command === 'migrate-v1') process.stdout.write(`${JSON.stringify(migrateV1(await load(file)), null, 2)}\n`);
@@ -172,7 +185,7 @@ try {
     process.stdout.write(config.version === 3 ? compileSkhdV3(config, await resolutionContext(config)) : compileSkhd(config));
   }
   else {
-    process.stderr.write('usage: cli.mjs <starter|starter-v3|validate|compile|compile-to|migrate-v1|migrate-v2|skhd> [file|-] [output]\n');
+    process.stderr.write('usage: cli.mjs <starter|starter-v3|validate|compile|compile-to|status|migrate-v1|migrate-v2|skhd> [file|-] [output]\n');
     process.exitCode = 2;
   }
 } catch (error) {

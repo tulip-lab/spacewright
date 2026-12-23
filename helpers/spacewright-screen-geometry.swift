@@ -102,7 +102,34 @@ func menuBarInsets() -> ((UInt32, CFUUID) -> CGFloat)? {
     #endif
 }
 
-func desktopStatus() -> [String: Any] {
+// Read the WindowServer roster independently of the yabai daemon.
+func nativeSpaces(displayUUIDs: [String], mainUUID: String) -> [[String: Any]]? {
+    guard let skylight = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY),
+          let connectionSymbol = dlsym(skylight, "SLSMainConnectionID"),
+          let spacesSymbol = dlsym(skylight, "SLSCopyManagedDisplaySpaces") else { return nil }
+    defer { dlclose(skylight) }
+    let connection = unsafeBitCast(connectionSymbol, to: (@convention(c) () -> Int32).self)()
+    let copySpaces = unsafeBitCast(spacesSymbol, to: (@convention(c) (Int32) -> Unmanaged<CFArray>?).self)
+    guard let displays = copySpaces(connection)?.takeRetainedValue() as? [[String: Any]] else { return nil }
+    var seenDisplays = Set<String>()
+    var seenSpaces = Set<String>()
+    var roster = [[String: Any]]()
+    for display in displays {
+        guard let identifier = display["Display Identifier"] as? String,
+              let spaces = display["Spaces"] as? [[String: Any]], !spaces.isEmpty else { return nil }
+        let uuid = (identifier == "Main" ? mainUUID : identifier).uppercased()
+        guard seenDisplays.insert(uuid).inserted else { return nil }
+        for space in spaces {
+            guard let spaceUUID = (space["uuid"] as? String)?.uppercased(), !spaceUUID.isEmpty,
+                  seenSpaces.insert(spaceUUID).inserted, let type = space["type"] as? Int else { return nil }
+            roster.append(["uuid": spaceUUID, "displayUuid": uuid, "type": type])
+        }
+    }
+    guard seenDisplays == Set(displayUUIDs.map { $0.uppercased() }) else { return nil }
+    return roster
+}
+
+func desktopStatus(includeSpaces: Bool = false) -> [String: Any] {
     func result(_ status: String, _ uuids: [String] = [], _ layout: [String] = []) -> [String: Any] {
         ["status": status, "displayUuids": uuids.sorted(), "displayLayout": layout.sorted()]
     }
@@ -146,11 +173,15 @@ func desktopStatus() -> [String: Any] {
         let frame = CGDisplayBounds(id)
         return "\(uuid):\(frame.origin.x):\(frame.origin.y):\(frame.width):\(frame.height):\(CGDisplayRotation(id))"
     }
-    return result("ready", uuids, layout)
+    var ready = result("ready", uuids, layout)
+    if includeSpaces, let main = ids.firstIndex(of: CGMainDisplayID()), let spaces = nativeSpaces(displayUUIDs: uuids, mainUUID: uuids[main]) {
+        ready["spaces"] = spaces
+    }
+    return ready
 }
 
 if CommandLine.arguments.contains("--desktop-state") {
-    let data = try JSONSerialization.data(withJSONObject: desktopStatus())
+    let data = try JSONSerialization.data(withJSONObject: desktopStatus(includeSpaces: CommandLine.arguments.contains("--space-roster")))
     FileHandle.standardOutput.write(data)
     exit(0)
 }

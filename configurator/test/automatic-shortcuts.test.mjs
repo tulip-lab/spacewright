@@ -187,3 +187,59 @@ else process.exit(99);
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test('configuration status compares live size-dependent variants with the generated runtime', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'spacewright-config-status-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const configRoot = join(root, 'config'), stateRoot = join(root, 'state'), fakeBin = join(root, 'bin');
+  await Promise.all([mkdir(configRoot), mkdir(stateRoot), mkdir(fakeBin)]);
+  const configFile = join(configRoot, 'config.v3.json'), displaysFile = join(root, 'displays.json');
+  const runtimeFile = join(configRoot, 'generated', 'runtime.json');
+  const config = starterV3(), coding = config.workspaces.coding;
+  coding.configurations.compact = { ...coding.configurations.wide, layout: { type: 'window', role: 'editor' } };
+  config.hardwareProfiles.mac_mini.setups.single_wide.workspaceSizeOverrides = { coding: [{ maxWidth: 1500, configuration: 'compact' }] };
+  await writeFile(configFile, JSON.stringify(config));
+  await writeFile(join(stateRoot, 'machine.json'), JSON.stringify({
+    version: 2, hardwareProfile: 'mac_mini', hardwareProfileConfirmed: true, displayBindings: { wide: 'D', tall: 'D' },
+    topologySelections: { 'external:wide': 'single_wide', 'external:tall': 'single_tall' }
+  }));
+  await writeFile(join(fakeBin, 'sysctl'), '#!/bin/sh\necho Macmini9,1\n', { mode: 0o755 });
+  await writeFile(join(fakeBin, 'yabai'), '#!/bin/sh\n[ "$3" = --displays ] || exit 99\ncat "$SPACEWRIGHT_TEST_DISPLAYS"\n', { mode: 0o755 });
+  const env = { ...process.env, PATH: `${fakeBin}:${process.env.PATH}`,
+    SPACEWRIGHT_CONFIG_ROOT: configRoot, SPACEWRIGHT_STATE_ROOT: stateRoot, SPACEWRIGHT_TEST_DISPLAYS: displaysFile };
+  const run = (...args) => exec(cli, args, { env });
+  const status = async () => JSON.parse((await run('config-status').catch(error => error)).stdout);
+  const resize = (w, h) => writeFile(displaysFile, JSON.stringify([{ uuid: 'D', index: 1, frame: { x: 0, y: 0, w, h } }]));
+  await resize(1920, 1080);
+  assert.equal((await status()).status, 'generated_missing');
+  await run('config-compile');
+  const compiled = await readFile(runtimeFile, 'utf8');
+  assert.equal((await status()).status, 'current');
+  await resize(1366, 1024);
+  const compact = await status();
+  assert.equal(compact.status, 'display_context_changed');
+  assert.equal(compact.live.setup, 'single_wide');
+  assert.equal(compact.generated.setup, 'single_wide');
+  assert.equal(compact.live.workspaceConfigurations.coding, 'compact');
+  assert.equal(compact.generated.workspaceConfigurations.coding, 'wide');
+  assert.equal(compact.source_sha256, compact.compiled_source_sha256);
+  await resize(1024, 1920);
+  const tall = await status();
+  assert.equal(tall.status, 'display_context_changed');
+  assert.equal(tall.live.setup, 'single_tall');
+  assert.equal(tall.generated.setup, 'single_wide');
+  await resize(1200, 1200);
+  assert.equal((await status()).status, 'display_context_unresolved');
+  assert.equal(await readFile(runtimeFile, 'utf8'), compiled);
+  await resize(1920, 1080);
+  const corrupt = JSON.parse(compiled);
+  corrupt.active_setup = 'single_tall';
+  await writeFile(runtimeFile, JSON.stringify(corrupt));
+  assert.equal((await status()).status, 'generated_invalid');
+  await writeFile(runtimeFile, compiled);
+  await writeFile(configFile, '{}');
+  const invalid = await status();
+  assert.equal(invalid.status, 'source_invalid');
+  assert.equal(invalid.live, null);
+  assert.equal(invalid.generated.setup, 'single_wide');
+});
