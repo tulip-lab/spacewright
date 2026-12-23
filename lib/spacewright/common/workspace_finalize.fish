@@ -76,8 +76,13 @@ function workspace_cleanup_empty_spaces --description "Destroy policy-approved e
     set -l occupant_windows_json (echo $windows_json | workspace_space_occupant_windows_json)
     or return 1
 
+    set occupant_windows_json (echo $occupant_windows_json | ws_jq -c 'map({space})')
+    or return 1
+    set -l displays (ws_query_displays workspace_cleanup_empty_spaces initial)
+    or return 1
     set -l candidates (echo $spaces_json | ws_jq -r \
         --arg home "$home_uuid" \
+        --argjson displays "$displays" \
         --arg policy "$cleanup_policy" \
         --argjson windows "$occupant_windows_json" '
             def ordinary_count($space):
@@ -104,60 +109,89 @@ function workspace_cleanup_empty_spaces --description "Destroy policy-approved e
               )
             | add // []
             | sort_by(.index) | reverse | .[]
-            | [.uuid, (.index|tostring), (.display|tostring)] | @tsv
+            | . as $space
+            | [$displays[] | select(.index == $space.display) | .uuid] as $ids
+            | if ($ids | length) != 1 or ($ids[0] | type != "string" or length == 0)
+                 or (.uuid | type != "string" or length == 0) then error("missing cleanup identity") end
+            | [.uuid, (.display|tostring), $ids[0], (.label // "")] | @tsv
         ')
     or return 1
 
     for candidate in $candidates
         set -l parts (string split \t -- "$candidate")
         set -l uuid $parts[1]
-        set -l live_spaces (ws_query_spaces workspace_cleanup_empty_spaces "before-destroy-$uuid")
-        or return 1
-        set -l live_windows (ws_query_windows workspace_cleanup_empty_spaces "before-destroy-$uuid")
-        or return 1
-        set -l live_occupant_windows (echo $live_windows | workspace_space_occupant_windows_json)
-        or return 1
-
-        set -l live_info (echo $live_spaces | ws_jq -r --arg uuid "$uuid" '
-            first(.[] | select(.uuid==$uuid) | [.index, .display] | @tsv) // empty
-        ')
-        or return 1
-        if test -z "$live_info"
-            continue
-        end
-
-        set -l live_parts (string split \t -- "$live_info")
-        set -l live_index $live_parts[1]
-        set -l display $live_parts[2]
-        echo $live_occupant_windows | ws_jq -e --argjson space $live_index \
-            'any(.[]; .space==$space)' >/dev/null
-        and continue
-
-        if test -n "$focus_uuid" -a "$uuid" = "$focus_uuid"
-            set -l safe_index (echo $live_spaces | ws_jq -r \
-                --argjson display $display \
-                --arg uuid "$uuid" \
-                --arg home "$home_uuid" \
-                --argjson windows "$live_occupant_windows" '
-                    def ordinary_count($space):
-                        [$windows[] | select(.space==$space.index)] | length;
-
-                    first(.[]
-                        | select(.display==$display and .uuid!=$uuid)
-                        | select(.uuid==$home or ordinary_count(.)>0)
-                        | .index)
-                    // first(.[] | select(.display==$display and .uuid!=$uuid) | .index)
-                    // empty
-                ')
-            if test -z "$safe_index"
-                return 1
-            end
-            ws_focus_space $safe_index >/dev/null 2>&1
+        set -l phase "before-destroy-$uuid"
+        for pass in 1 2
+            set -l live_displays (ws_query_displays workspace_cleanup_empty_spaces "$phase")
             or return 1
-        end
+            set -l live_windows (ws_query_windows workspace_cleanup_empty_spaces "$phase")
+            or return 1
+            set -l occupants (echo $live_windows | workspace_space_occupant_windows_json)
+            or return 1
+            # Keep titles and large window records out of jq command arguments.
+            set occupants (echo $occupants | ws_jq -c 'map({space})')
+            or return 1
+            set -l roster (echo $live_windows | ws_jq -c 'map({id,space,sticky:.["is-sticky"]})')
+            or return 1
+            set -l live_spaces (ws_query_spaces workspace_cleanup_empty_spaces "$phase")
+            or return 1
+            # Only the index may change after earlier deletions. A missing
+            # window from the Space roster makes occupancy indeterminate.
+            set -l live_index (echo $live_spaces | ws_jq -r \
+                --arg uuid "$uuid" --argjson display "$parts[2]" --arg physical "$parts[3]" --arg label "$parts[4]" \
+                --argjson displays "$live_displays" --argjson windows "$roster" --argjson occupants "$occupants" '
+                . as $spaces
+                | select([$displays[] | select(.index == $display or .uuid == $physical) | [.index,.uuid]] == [[$display,$physical]])
+                | select([.[] | select(.display == $display)] | length > 1)
+                | [.[] | select(.uuid == $uuid)] | select(length == 1) | .[0] as $s
+                | select($s.display == $display and $s.label == $label and ($s["is-native-fullscreen"] != true))
+                | select(($s.index | type == "number" and . > 0) and ([$spaces[] | select(.index == $s.index)] | length == 1))
+                | select(($s.windows | type) == "array" and all($s.windows[]; . as $id |
+                    any($windows[]; .id == $id and (.sticky == true or .space == $s.index))))
+                | select(any($occupants[]; .space == $s.index) | not)
+                | $s.index
+            ')
+            or return 1
+            test -n "$live_index"; or break
 
-        ws_yabai -m space $live_index --destroy >/dev/null 2>&1
-        or return 1
+            if test "$pass" = 1; and test "$uuid" = "$focus_uuid"
+                set -l safe_index (echo $live_spaces | ws_jq -r \
+                    --argjson display "$parts[2]" --arg uuid "$uuid" --arg home "$home_uuid" --argjson windows "$occupants" '
+                    [.[] | select(.display==$display and .uuid!=$uuid)]
+                    | (first(.[] | . as $s | select(.uuid==$home or any($windows[]; .space==$s.index))) // first)
+                    | .index // empty
+                ')
+                or return 1
+                test -n "$safe_index"; or return 1
+                ws_focus_space $safe_index >/dev/null 2>&1
+                or return 1
+                set phase "after-focus-$uuid"
+                continue
+            end
+            echo $live_spaces | ws_jq -e --arg uuid "$uuid" 'all(.[] | select(.uuid==$uuid); .["has-focus"] != true and .["is-visible"] != true)' >/dev/null
+            or break
+
+            ws_yabai -m space $live_index --destroy >/dev/null 2>&1
+            or return 1
+            set -l removed 0
+            for attempt in 1 2 3
+                if test $attempt -gt 1
+                    if set -q SPACEWRIGHT_EXECUTION_RUN_ID
+                        ws_execution_budget confirmation; or return 1
+                    end
+                    sleep 0.1
+                end
+                set -l confirmed (ws_query_spaces workspace_cleanup_empty_spaces "confirm-$uuid")
+                or return 1
+                if echo $confirmed | ws_jq -e --arg uuid "$uuid" --argjson display "$parts[2]" '
+                    any(.[]; .display == $display) and all(.[]; .uuid != $uuid)' >/dev/null
+                    set removed 1
+                    break
+                end
+            end
+            test $removed -eq 1; or return 1
+            break
+        end
     end
 end
 

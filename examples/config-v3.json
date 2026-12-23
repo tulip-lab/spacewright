@@ -147,7 +147,7 @@
           "name": "Default external display",
           "compatibilityMode": "solo",
           "match": {
-            "displays": [{ "kind": "external" }],
+            "displays": [{ "role": "wide", "kind": "external" }],
             "allowAdditionalDisplays": true
           },
           "lanes": [{ "role": "wide", "workspaceOrder": ["coding"] }],

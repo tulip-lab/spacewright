@@ -6,7 +6,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import { compileSkhd, migrateV1, starterConfig, validateV2 } from './lib/config-v2.mjs';
 import { compileSkhdV3, compileV3, migrateV2ToV3, resolveV3, starterV3, validateV3 } from './lib/config-v3.mjs';
-import { atomicText, generationDocument, stableRead, verifyRuntimeDocument, withConfigurationWrite } from './lib/config-store.mjs';
+import { assertConfigurationReadable, atomicText, generationDocument, stableRead, verifyRuntimeDocument, withConfigurationWrite } from './lib/config-store.mjs';
 import { detectMacHardware } from './lib/hardware-detection.mjs';
 
 import { discoverDisplays } from './lib/discovery.mjs';
@@ -81,20 +81,34 @@ async function readCompiledDocument({ownedWrite = false} = {}) {
 }
 
 async function runtimeStatus(output) {
-  let generated, generatedStatus;
-  try { generated = await load(output); }
-  catch (error) { generatedStatus = error.code === 'ENOENT' ? 'generated_missing' : 'generated_invalid'; }
+  const root = dirname(resolve(file));
+  let generated, generatedStatus, stored, candidate, issue;
+  try {
+    await assertConfigurationReadable(root);
+    try {
+      stored = await readFile(output, 'utf8');
+      generated = JSON.parse(stored);
+      if (!generated?.generated?.runtime_sha256 || !verifyRuntimeDocument(generated, generated).ok) {
+        generatedStatus = 'generated_invalid';
+      }
+    } catch (error) {
+      generatedStatus = error.code === 'ENOENT' ? 'generated_missing' : 'generated_invalid';
+    }
+    try { candidate = await readCompiledDocument(); }
+    catch (error) {
+      const codes = ['source_invalid', 'display_context_unresolved'];
+      issue = { code: error instanceof SyntaxError ? 'source_invalid' : codes.includes(error.code) ? error.code : 'source_unavailable',
+        message: error.message };
+    }
+    if (!generatedStatus && stored !== await readFile(output, 'utf8').catch(() => null)) {
+      generatedStatus = 'generated_outdated';
+    }
+    await assertConfigurationReadable(root);
+  } catch (error) {
+    issue = { code: 'incomplete', message: error.message };
+    generated = candidate = undefined;
+  }
   const metadata = generated?.generated;
-  if (!generatedStatus && (!metadata?.runtime_sha256 || !verifyRuntimeDocument(generated, generated).ok)) {
-    generatedStatus = 'generated_invalid';
-  }
-  let candidate, issue;
-  try { candidate = await readCompiledDocument(); }
-  catch (error) {
-    const codes = ['source_invalid', 'display_context_unresolved'];
-    issue = { code: error instanceof SyntaxError ? 'source_invalid' : codes.includes(error.code) ? error.code : 'source_unavailable',
-      message: error.message };
-  }
   const live = candidate?.generated;
   const status = issue?.code || generatedStatus
     || (metadata.source_sha256 !== live.source_sha256 ? 'source_changed'
@@ -151,6 +165,10 @@ try {
         const document = await readCompiledDocument({ownedWrite:true});
         transaction.beginWrite();
         await atomicText(output, `${JSON.stringify(document,null,2)}\n`);
+        if (flags['repair-incomplete-save']) {
+          const verified = verifyRuntimeDocument(await load(output), await readCompiledDocument({ownedWrite:true}));
+          if (!verified.ok) throw new Error(verified.detail);
+        }
       }, {repair:flags['repair-incomplete-save'] === true, trackWrites:true});
     }
   }

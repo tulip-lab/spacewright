@@ -335,3 +335,31 @@ test('current setup controller pins the setup and omits physical display profile
     assert.equal(history.status,'completed');
   } finally {await rm(root,{recursive:true,force:true});}
 });
+
+test('public cancellation preview leaves an active transition running and rejects invalid flags', async t => {
+  const { root, stateRoot, fakeFish, log } = await fixture();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const env = { ...process.env, SPACEWRIGHT_STATE_ROOT: stateRoot, SPACEWRIGHT_BANNER_DISABLE: '1',
+    SPACEWRIGHT_TRANSITION_FISH: fakeFish, FAKE_LOG: log, FAKE_DURATION: '2' };
+  const cancel = (...args) => execFileAsync(join(process.cwd(), 'bin/spacewright'), ['mode-cancel', ...args], { env });
+  const idle = JSON.parse((await cancel('--dry-run')).stdout);
+  assert.equal(idle.wouldCancel, false);
+  await assert.rejects(readFile(join(stateRoot, 'mode-transition/cancel')), { code: 'ENOENT' });
+  const transition = spawn(process.execPath, args(stateRoot, 'wide'), { env, stdio: 'ignore' });
+  try {
+    await waitFor(async () => (await readFile(log, 'utf8').catch(() => '')).includes('started'));
+    const preview = JSON.parse((await cancel('--dry-run', '--json')).stdout);
+    assert.equal(preview.wouldCancel, true);
+    assert.equal(preview.mutates, false);
+    assert.equal(preview.mode, 'wide');
+    assert.ok(preview.runId);
+    for (const option of ['--dry-rn', '--dry-run=false', 'extra']) await assert.rejects(cancel(option));
+    await waitForChild(transition);
+    const status = JSON.parse(await readFile(join(stateRoot, 'mode-transition/status.json')));
+    assert.equal(status.runId, preview.runId);
+    assert.equal(status.status, 'completed');
+  } finally {
+    if (transition.exitCode === null && !transition.signalCode) transition.kill('SIGTERM');
+    await waitForChild(transition);
+  }
+});

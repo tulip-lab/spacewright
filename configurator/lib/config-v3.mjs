@@ -798,7 +798,7 @@ export function starterV3() {
       },
       other: {
         name: 'Other Mac', match: { family: 'other' }, setups: {
-          default: { name: 'Default display', compatibilityMode: 'solo', match: { displays: [{ kind: 'external' }], allowAdditionalDisplays: true }, lanes: [{ role: 'wide', workspaceOrder: ['coding'] }], workspaceConfigurations: { coding: 'laptop' } }
+          default: { name: 'Default display', compatibilityMode: 'solo', match: { displays: [{ role: 'wide', kind: 'external' }], allowAdditionalDisplays: true }, lanes: [{ role: 'wide', workspaceOrder: ['coding'] }], workspaceConfigurations: { coding: 'laptop' } }
         }
       }
     },

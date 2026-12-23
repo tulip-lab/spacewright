@@ -165,6 +165,10 @@ function __work_smoke_finalization_cleanup
     set -g __work_smoke_cleanup_focused
     set -g __work_smoke_cleanup_window_queries 0
 
+    function ws_query_displays
+        echo '[{"index":1,"uuid":"D1"},{"index":2,"uuid":"D2"},{"index":3,"uuid":"D3"}]'
+    end
+
     function ws_query_spaces
         if test "$__work_smoke_cleanup_scenario" = failure
             return 1
@@ -182,7 +186,9 @@ function __work_smoke_finalization_cleanup
           {"index":10,"uuid":"EMPTY_CONTROL","display":1,"label":"coding_control"},
           {"index":11,"uuid":"EMPTY_MANAGED","display":2,"label":"gtd_ai"},
           {"index":12,"uuid":"HEADLESS_ROOT","display":2,"label":""}
-        ]'
+        ]' | jq -c --arg removed (string join , -- 0 $__work_smoke_cleanup_destroyed) '
+            ($removed | split(",") | map(tonumber)) as $ids
+            | map(select(.index as $i | $ids | index($i) == null) | .windows = [])'
     end
 
     function ws_query_windows

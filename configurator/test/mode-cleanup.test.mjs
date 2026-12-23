@@ -79,3 +79,75 @@ test('an occupied middle blank Space is retained, including a minimized window',
   f.snapshot.windows.push({...f.snapshot.windows[0],id:99,space:f.snapshot.spaces.find(s=>s.uuid==='BLANK-1').index,minimized:true});
   assert.deepEqual(f.plan().actions.filter(a=>a.type==='remove_empty_space').map(a=>a.spaceUuid),['BLANK-2']);
 });
+
+for (const policy of ['none', 'managed', 'all']) test(policy + ' keeps local cleanup independent of global cleanup', () => {
+  const f = fixture({ policy });
+  f.snapshot.spaces.find(s => s.uuid === 'BLANK-1').label = 'sandbox_wide';
+  f.snapshot.spaces.find(s => s.uuid === 'PERSONAL').label = 'code_wide';
+  f.desired.oppositeVariants = [{ workspaceId: 'code', mode: 'wide', label: 'code_wide' }];
+  const removals = () => f.plan().actions.filter(a => a.type === 'remove_empty_space').map(a => a.label).sort();
+  assert.deepEqual(removals(), { none: ['code_wide'], managed: ['code_wide', 'sandbox_wide'],
+    all: ['', 'code_wide', 'sandbox_wide'] }[policy]);
+  f.desired.target = { kind: 'workspace', id: 'code', mode: 'tall' };
+  f.desired.workspaces = f.desired.workspaces.slice(0, 1);
+  assert.deepEqual(removals(), ['code_wide']);
+});
+
+test('direct Fish cleanup rechecks exact identity and occupancy after focus and verifies removal', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const output = execFileSync('fish', ['--no-config', '-c', `
+    source lib/spacewright/common/workspace_finalize.fish
+    function ws_jq; command jq $argv; end
+    function spacewright_config_effective; echo '{}'; end
+    function ws_query_displays
+        if test "$scenario" = replaced; and test "$argv[2]" != initial
+            echo '[{"index":1,"uuid":"replacement"}]'
+        else
+            echo '[{"index":1,"uuid":"D"}]'
+        end
+    end
+    function ws_query_spaces
+        set -l spaces '[{"uuid":"H","index":1,"display":1,"label":"","windows":[]},{"uuid":"S","index":2,"display":1,"label":"sandbox_tall","windows":[]}]'
+        if test "$argv[2]" = after-focus-S
+            switch "$scenario"
+                case renamed
+                    echo $spaces | jq -c '.[1].label="personal"'; return
+                case moved
+                    echo $spaces | jq -c '.[1].display=2'; return
+                case last
+                    echo $spaces | jq -c '.[1:]'; return
+                case unknown
+                    echo $spaces | jq -c '.[1].windows=[99]'; return
+                case duplicate
+                    echo $spaces | jq -c '.+[.[1]]'; return
+                case renumber
+                    echo $spaces | jq -c '.[1].index=3'; return
+            end
+        end
+        if test "$argv[2]" = confirm-S; and test "$scenario" != ineffective
+            echo $spaces | jq -c '.[:1]'; return
+        end
+        echo $spaces
+    end
+    function ws_query_windows
+        if test "$scenario" = occupied; and test "$argv[2]" = after-focus-S
+            echo '[{"id":1,"space":2,"app":"Editor"}]'
+        else
+            echo '[]'
+        end
+    end
+    function ws_focus_space; set -g focused $argv[1]; end
+    function ws_yabai; set -ga removed $argv[3]; end
+    for name in stable renamed moved replaced last unknown occupied duplicate renumber ineffective
+        set -g scenario $name
+        set -g removed
+        set -g focused
+        workspace_cleanup_empty_spaces --policy managed --focus-uuid S --home-uuid H
+        echo "$name|$status|$focused|$removed"
+    end
+  `], { cwd: new URL('../..', import.meta.url), encoding: 'utf8' });
+  assert.deepEqual(output.trim().split('\n'), [
+    'stable|0|1|2', 'renamed|0|1|', 'moved|0|1|', 'replaced|0||', 'last|0|1|',
+    'unknown|0|1|', 'occupied|0|1|', 'duplicate|0|1|', 'renumber|0|1|3', 'ineffective|1|1|2'
+  ]);
+});

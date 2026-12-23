@@ -174,7 +174,9 @@ or workspace; arbitrary shell is not accepted.
 
 `settings.cleanupEmptySpaces` controls final mode cleanup. `managed` (the
 default) removes only safe empty SpaceWright Sandbox Spaces, `all` also removes
-safe empty unlabeled Spaces, and `none` disables cleanup. A single-workspace
+safe empty unlabeled Spaces, and `none` disables global cleanup. Local cleanup of empty
+inactive workspaces and other modes of the selected workspaces still applies.
+A single-workspace
 activation never performs global empty-Space cleanup regardless of this
 setting.
 

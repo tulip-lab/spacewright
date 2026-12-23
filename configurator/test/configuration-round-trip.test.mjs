@@ -114,6 +114,10 @@ esac
 
   await page.goto(service.url);
   await page.getByRole('heading', { name: /1 displays · 1 Spaces · 2 windows/ }).waitFor();
+  await page.locator('#nav [data-view="automation"]').click();
+  assert.equal(await page.getByLabel('Global empty Space cleanup').inputValue(), 'managed');
+  assert.match(await page.locator('.automation-settings').innerText(), /other modes are cleaned separately/);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth), true);
   await page.locator('#nav [data-view="history"]').click();
   await page.getByRole('heading', { name: 'Workspace activity & restore points' }).waitFor();
   await page.getByRole('heading', { name: 'GTD AI · solo' }).waitFor();
