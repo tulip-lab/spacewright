@@ -28,7 +28,7 @@ export function recoveryTarget(window, spaceUuid, snapshot) {
   if (!space) throw Object.assign(new Error('original Space no longer exists'), {code:'SPACEWRIGHT_RECOVERY_SKIP'});
   return {current,space};
 }
-export async function restoreWindow(window, spaceUuid, {discover, run, prepareMove, beforeCommand = async () => {},afterCommand=async()=>{}}) {
+export async function restoreWindow(window, spaceUuid, {discover, run, prepareMove, confirmMove, beforeCommand = async () => {},afterCommand=async()=>{}}) {
   const commands = [['--space', null]];
   if (window.movable) commands.push(['--move', `abs:${Math.round(window.frame.x)}:${Math.round(window.frame.y)}`]);
   if (window.resizable) commands.push(['--resize', `abs:${Math.round(window.frame.w)}:${Math.round(window.frame.h)}`]);
@@ -36,13 +36,27 @@ export async function restoreWindow(window, spaceUuid, {discover, run, prepareMo
   try {
     for (const [operation, value] of commands) {
       const snapshot = await discover();
-      const {space} = recoveryTarget(window, spaceUuid, snapshot);
+      const {space, current: before} = recoveryTarget(window, spaceUuid, snapshot);
+      if (operation === '--space' && before.space === space.index && (space.display == null || before.display === space.display)) continue;
+      if (operation !== '--space' && before.space !== space.index) throw new Error('recovery Space changed before geometry adjustment');
       const move = operation === '--space' && prepareMove ? await prepareMove(snapshot, space) : null;
       const args = ['-m','window',String(window.id),operation,value ?? String(space.index)];
       await beforeCommand(args, move);
       attempted.push(args);
       if (move) await move.run();
       else await run('yabai',args);
+      if (operation === '--space' && confirmMove) {
+        await confirmMove(after => {
+          const { current, space: resolved } = recoveryTarget(window, spaceUuid, after);
+          const display = state => state.displays.find(d => d.index === state.spaces.find(s => s.uuid === spaceUuid)?.display)?.uuid;
+          if (!display(snapshot) || display(snapshot) !== display(after) || resolved.managedId !== space.managedId) {
+            throw new Error('recovery target changed during confirmation');
+          }
+          return current.space === resolved.index && current.display === resolved.display;
+        });
+        await afterCommand(args, true);
+        continue;
+      }
       const {current,space:resolved}=recoveryTarget(window,spaceUuid,await discover());
       const expected=operation==='--space'?{space:resolved.index}:operation==='--move'?{x:Math.round(window.frame.x),y:Math.round(window.frame.y)}:{w:Math.round(window.frame.w),h:Math.round(window.frame.h)};
       const matches=Object.entries(expected).every(([k,v])=>k==='space'?current.space===v:Math.abs(current.frame[k]-v)<=2);

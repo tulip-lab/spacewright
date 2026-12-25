@@ -350,6 +350,11 @@ export async function runTransition({
         summary.skipped && `${summary.skipped} skipped`,
         summary.inactive.length && `inactive: ${summary.inactive.join(', ')}`];
       process.stderr.write(`[INFO] ${details.filter(Boolean).join(' · ')}\n`);
+      for (const workspace of summary.workspaces || []) {
+        if (['failed', 'blocked', 'pending'].includes(workspace.status)) {
+          process.stderr.write(`[WARN] ${workspace.workspaceId} ${workspace.status}, ${workspace.pending} pending\n`);
+        }
+      }
       for (const item of summary.unavailable) {
         process.stderr.write(`[WARN] ${item.workspaceId}/${item.role}: ${item.reasons.join(', ')}\n`);
       }

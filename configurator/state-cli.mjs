@@ -10,7 +10,9 @@ import { fileURLToPath } from 'node:url';
 import { buildExecutionPlan, captureWorkspace, compareState, layoutIssues, summarizeComparison } from './lib/state-engine.mjs';
 import { validateV2 } from './lib/config-v2.mjs';
 import { describeDisplays, resolveV3, topologyKey, validateV3 } from './lib/config-v3.mjs';
-import { needsSpaceMoveCompatibility, prepareSpaceMove } from './lib/yabai-space-move.mjs';
+import { layoutProgress, isolatedResizeFailure, independentPlacement } from './lib/layout-progress.mjs';
+import { confirmDesktopMutation } from './lib/pinned-executor.mjs';
+import { checkSpaceMoves, needsSpaceMoveCompatibility, prepareSpaceMove } from './lib/yabai-space-move.mjs';
 import { restoreWindow, sameWindowIdentity,recoveryCandidates } from './lib/recovery.mjs';
 import { atomicText, buildIdentity, generationDocument, hash, stableRead, verifyRuntimeDocument, withConfigurationWrite } from './lib/config-store.mjs';
 import { MISSION_CONTROL_ACTIVE, MISSION_CONTROL_EXIT, YABAI_QUERY_TIMEOUT_EXIT, discoveryFailure, desktopStateError, discoverDisplays, discoverSpaceMetadata, discoverFocusState, discoverState, readDesktopStatus, waitForDesktopReady } from './lib/discovery.mjs';
@@ -200,7 +202,8 @@ function printPlan(plan, comparison) {
 }
 
 function describeBlocker(blocker) {
-  if (blocker.message) return blocker.message;
+  if (blocker.message) return blocker.workspaceId && blocker.code?.startsWith('native_space_')
+    ? blocker.workspaceId + ' ' + blocker.message : blocker.message;
   const subject = [blocker.workspaceId, blocker.role, blocker.appKey].filter(Boolean).join('/');
   const reasons = blocker.rejectedReasons?.length ? ` (${blocker.rejectedReasons.join(', ')})` : '';
   return `${blocker.code}${subject ? ` ${subject}` : ''}${reasons}`;
@@ -344,7 +347,7 @@ function assertLayoutContext(initial, snapshot, effects) {
   }
 }
 
-async function assertExecutionContext(initial,effects = []) {
+async function assertExecutionContext(initial,effects = [], beforeCleanup = false) {
   await assertSavedConfiguration(initial);
   const snapshot = await discover(initial.machine);
   assertLayoutContext(initial, snapshot, effects);
@@ -357,6 +360,9 @@ async function assertExecutionContext(initial,effects = []) {
   if (occupancyBlockers.length) throw new Error(`${occupancyBlockers.map(describeBlocker).join('; ')}; replan required`);
   if (!sameSelection(currentPlan, initial.plan)) {
     throw Object.assign(new Error('planned windows or ownership changed; replan required'), { code: WINDOWS_CHANGED });
+  }
+  if (beforeCleanup && currentPlan.actions.some(a => ['move_window', 'ensure_space', 'move_space'].includes(a.type))) {
+    throw new Error('unresolved window or Space placement before cleanup; replan required');
   }
   if(!currentPlan.executable)throw new Error(`execution preconditions changed: ${currentPlan.blockers.map(describeBlocker).join('; ')}; replan required`);
   return snapshot;
@@ -388,22 +394,38 @@ async function sampleReplan(target, initial, effects, { allowPreparation = false
 }
 
 async function runLayout(context, journal, journalFile, attempt, recoverWindowChanges, observeSnapshot) {
+  const isolated = new Set();
   for (const step of context.plan.executionSteps) {
+    if (isolated.size && !independentPlacement(context, step, isolated)) {
+      journal.steps.push({ ...step, attempt, status: 'deferred', reason: 'prior_workspace_failure' });
+      continue;
+    }
     assertNotCancelled();
     try {
-      const snapshot = await assertExecutionContext(context, journal.effects);
+      const cleanup = ['cleanup_workspace', 'finalize_mode'].includes(step.action)
+        && context.plan.actions.some(action => action.type === 'remove_empty_space');
+      const snapshot = await assertExecutionContext(context, journal.effects, cleanup);
       observeSnapshot?.(snapshot);
     } catch (error) {
+      if (isolated.size) throw error;
       if (error.code === MISSION_CONTROL_ACTIVE) return MISSION_CONTROL_EXIT;
       if (observeSnapshot && error.code === 'SPACEWRIGHT_YABAI_QUERY_TIMEOUT') return YABAI_QUERY_TIMEOUT_EXIT;
       if (!recoverWindowChanges || error.code !== WINDOWS_CHANGED) throw error;
       journal.logs.push({ timestamp: new Date().toISOString(), stream: 'system', line: error.message });
       return WINDOWS_CHANGED_EXIT;
     }
+    const previous = new Set(journal.effects.map(effect => effect.id));
     const exitCode = await runCommand(step.command, journal, journalFile, step, attempt);
     assertNotCancelled();
-    if (exitCode !== 0) return exitCode;
+    if (exitCode !== 0) {
+      if (isolated.size && ![1, 124, 130].includes(exitCode)) return 1;
+      if (exitCode !== 1 || !recoverWindowChanges || !isolatedResizeFailure(context, step,
+        journal.effects.filter(effect => effect.id && !previous.has(effect.id)))) return exitCode;
+      isolated.add(step.workspaceId);
+    }
   }
+  // Never finalize, clean up, change focus or report success on a partial run.
+  if (isolated.size) return 1;
   await waitForDesktopStateToSettle(context.plan.executionSteps);
   return 0;
 }
@@ -615,31 +637,6 @@ function stalePreview(expected, current, { includeSnapshot = !expected.planId, p
     reason: { code: 'plan_stale', message: `Preview expired: ${changed.map(key => labels[key]).join(', ')} changed. Preview again before running.` } };
 }
 
-function layoutProgress(journal, plan, currentPlan) {
-  const activePlan = journal.reconciliationPlan || plan;
-  const focus = new Set(['workspace_focus', 'resize_focus', 'resize_focus_restore',
-    'preparation_focus_departure', 'preparation_focus_restore']);
-  const placements = new Set(['move_window', 'resize_window']);
-  const describe = item => {
-    const window = item.identity || journal.before?.windows.find(entry => entry.id === item.windowId)
-      || journal.after?.windows.find(entry => entry.id === item.windowId);
-    const workspace = activePlan?.workspaces.find(entry => entry.workspaceId === item.workspaceId || entry.targetSpace?.uuid === item.spaceUuid);
-    return { type: item.type, ...(item.windowId != null && { windowId: item.windowId, app: window?.app }),
-      ...(workspace && { workspaceId: workspace.workspaceId, spaceLabel: workspace.label }),
-      ...(item.spaceUuid && { spaceUuid: item.spaceUuid }), ...(item.focus && { focus: item.focus }) };
-  };
-  const confirmed = { placement: [], focus: [], other: [] };
-  for (const effect of journal.effects.filter(item => item.status === 'verified_success')) {
-    confirmed[placements.has(effect.type) ? 'placement' : focus.has(effect.type) ? 'focus' : 'other'].push(describe(effect));
-  }
-  const unconfirmed = journal.effects.filter(item => item.id && item.status !== 'verified_success')
-    .map(item => ({ ...describe(item), status: item.status, exitCode: item.exitCode, reason: item.error, errorCode: item.errorCode }));
-  const pending = (currentPlan?.actions || activePlan?.actions || [])
-    .filter(item => currentPlan || !journal.effects.some(effect => effect.status === 'verified_success'
-      && placements.has(item.type) && effect.type === item.type && effect.windowId === item.windowId)).map(describe);
-  return { confirmed, unconfirmed, pending, pendingBasis: currentPlan ? 'live_verification' : 'planned_actions' };
-}
-
 function executionSummary(journal) {
   const comparison = journal.verification || journal.comparison;
   const drifts = comparison?.drifts || [];
@@ -656,6 +653,7 @@ function executionSummary(journal) {
     unavailable: drifts.filter(item => item.code === 'optional_window_missing' && item.rejectedReasons?.length)
       .map(({ workspaceId, role, rejectedReasons }) => ({ workspaceId, role, reasons: rejectedReasons })),
     fallbacks: journal.layoutIssues.filter(issue => issue.kind === 'fallback').length,
+    workspaces: journal.progress?.workspaces || [],
     skipped: journal.layoutIssues.filter(issue => issue.kind === 'skipped').length
   };
 }
@@ -844,7 +842,12 @@ async function applyPlan(target) {
       journal.compiledRuntime = await refreshAutoRuntime(initial);
     }
     if (!initial.plan.actions.length) {
-      journal.status='completed';journal.noop = true;finishRun();journal.plan=initial.plan;journal.after=initial.snapshot;journal.verification=initial.comparison;
+      journal.status = 'completed';
+      journal.noop = true;
+      journal.plan = initial.plan;
+      journal.after = initial.snapshot;
+      journal.verification = initial.comparison;
+      finishRun();
       await atomicWrite(journalFile,journal);
       await rememberLayout(initial, initial.snapshot);
       return { ...terminal(), noop: true, plan: initial.plan, comparison: initial.comparison };
@@ -1218,6 +1221,23 @@ async function recoveryCommand(exe, args) {
   if (result.code) throw new Error(result.stderr || `recovery command failed (${result.code})`);
 }
 
+async function recoveryMoveCheck(snapshot, candidates) {
+  // A vanished original Space is an explicit skip. No backend check
+  // or mutation is needed when every recovery target has disappeared.
+  if (!candidates.some(c => snapshot.spaces.some(s => s.uuid === c.spaceUuid))) return [];
+  if (snapshot.completeness !== 'complete') throw discoveryFailure(snapshot);
+  if (!snapshot.desktop || !needsSpaceMoveCompatibility) return [];
+  const moves = [];
+  for (const { window, spaceUuid } of candidates) {
+    const current = snapshot.windows.find(w => w.id === window.id);
+    const space = snapshot.spaces.find(s => s.uuid === spaceUuid);
+    if (!sameWindowIdentity(window, current) || !space || current.space === space.index && current.display === space.display) continue;
+    moves.push({ windowId: window.id, spaceUuid, targetDisplayUuid: snapshot.displays.find(d => d.index === space.display)?.uuid });
+  }
+  return checkSpaceMoves(snapshot, moves, () => currentDesktopStatus({ includeSpaces: true }),
+    { deadline: Math.min(executionDeadline, Date.now() + 2000), signal: cancellation.signal });
+}
+
 async function restoreRun(runId) {
   if (!/^[0-9]+-[a-f0-9]{8}$/.test(runId)) throw new Error('invalid run id; expected the id printed by “spacewright apply”');
   const journalFile = join(stateRoot, 'runs', `${runId}.json`);
@@ -1228,8 +1248,10 @@ async function restoreRun(runId) {
   if (flags['dry-run']) {
     const current = await discover();
     if (current.unavailable) throw new Error(current.message);
+    const blockers = await recoveryMoveCheck(current, candidates);
+    if (blockers.length) process.exitCode = 1;
     const currentIds = new Set(candidates.filter(({window:w})=>sameWindowIdentity(w,current.windows.find(c=>c.id===w.id))).map(c=>c.window.id));
-    return { dryRun: true, mutates: false, runId, snapshotId: current.snapshotId, windowIds: [...recoverableWindowIds].filter((id) => currentIds.has(id)), missingWindowIds: [...recoverableWindowIds].filter((id) => !currentIds.has(id)) };
+    return { dryRun: true, mutates: false, blockers, executable: !blockers.length, runId, snapshotId: current.snapshotId, windowIds: [...recoverableWindowIds].filter((id) => currentIds.has(id)), missingWindowIds: [...recoverableWindowIds].filter((id) => !currentIds.has(id)) };
   }
   const recoveryId = `${Date.now()}-${randomBytes(4).toString('hex')}`;
   const releaseLock = await acquireLock(recoveryId);
@@ -1243,6 +1265,8 @@ async function restoreRun(runId) {
     const current = await discover();
     assertNotCancelled();
     if (current.unavailable) throw new Error(current.message);
+    const blockers = await recoveryMoveCheck(current, candidates);
+    if (blockers.length) throw new Error(blockers.map(describeBlocker).join('; '));
     const currentSpacesByUuid = new Map(current.spaces.map((space) => [space.uuid, space]));
     const currentWindows = new Map(current.windows.map((window) => [window.id, window]));
     for (const {window,spaceUuid} of candidates) {
@@ -1266,9 +1290,15 @@ async function restoreRun(runId) {
             const issue = desktopStateError(desktop, snapshot.desktop.displayLayout);
             if (issue) throw issue;
             const targetDisplayUuid = snapshot.displays.find(display => display.index === space.display)?.uuid;
-            return prepareSpaceMove(desktop, { spaceUuid, targetDisplayUuid, windowId: window.id },
-              { deadline: executionDeadline, signal: cancellation.signal });
+            if (!Number.isSafeInteger(space.managedId)) throw new Error('missing current yabai managed Space ID');
+            return prepareSpaceMove(desktop, { spaceUuid, targetDisplayUuid, windowId: window.id, expectedManagedId: space.managedId },
+              { deadline: executionDeadline, signal: cancellation.signal, requireNative: true });
           },
+          confirmMove: verify => confirmDesktopMutation(snapshot => {
+            const issue = current.desktop && desktopStateError(snapshot.desktop, current.desktop.displayLayout);
+            if (issue) throw issue;
+            return verify(snapshot);
+          }, discover, { check: assertNotCancelled, poll: () => consumeBudget(stateRoot, 'confirmation', { env: executionLease.env }) }),
           beforeCommand: async (args, move) => {
             step.commands ||= [];
             step.commands.push({ args, status: 'attempted_unknown', identity: window, spaceUuid,
@@ -1283,6 +1313,14 @@ async function restoreRun(runId) {
         if (['SPACEWRIGHT_CANCELLED','SPACEWRIGHT_TIMEOUT'].includes(error.code)) throw error;
         if (error.code === 'SPACEWRIGHT_RECOVERY_SKIP') { step.status = 'skipped'; step.reason = error.message; result.skipped.push({windowId:window.id,reason:error.message}); continue; }
         step.status = 'failed'; step.error = error.message; result.failed.push({ windowId: window.id, error: error.message });
+        const command = step.commands?.at(-1);
+        if (command?.status === 'attempted_unknown' && command.args[3] === '--space') {
+          step.finishedAt = new Date().toISOString();
+          for (const pending of candidates.slice(recoveryJournal.steps.length)) {
+            result.skipped.push({ windowId: pending.window.id, reason: 'earlier move unconfirmed' });
+          }
+          break;
+        }
       }
       step.finishedAt = new Date().toISOString();
       await atomicWrite(recoveryFile, recoveryJournal);
@@ -1300,8 +1338,8 @@ async function restoreRun(runId) {
     result.status = recoveryJournal.status;
     try{await atomicWrite(recoveryFile,recoveryJournal);}
     catch(writeError){process.stderr.write(`terminal recovery journal unavailable: ${writeError.message}; run=${recoveryId} status=${result.status} lastWindow=${interruptedStep?.windowId || 'none'}\n`);}
-    if (['SPACEWRIGHT_CANCELLED','SPACEWRIGHT_TIMEOUT'].includes(error.code)) return result;
-    throw error;
+    result.error = error.message;
+    return result;
   } finally { await releaseLock(); }
 }
 
@@ -1389,6 +1427,8 @@ async function main() {
     const result = await restoreRun(positional[0]);
     const label = result.status === 'completed' ? 'OK' : String(result.status || 'DRY RUN').toUpperCase();
     flags.json ? print(result) : console.log(result.dryRun ? `DRY RUN window candidates=${result.windowIds.length} missing=${result.missingWindowIds.length}` : `${label}    restored=${result.restored.length} skipped=${result.skipped.length} failed=${result.failed.length}`);
+    if (!flags.json && result.error) console.error(result.error);
+    if (!flags.json) for (const blocker of result.blockers || []) console.error('BLOCK   ' + describeBlocker(blocker));
     if (!result.dryRun && result.status === 'cancelled') process.exitCode = 130;
     else if (!result.dryRun && result.status === 'timed_out') process.exitCode = 124;
     else if (!result.dryRun && result.status !== 'completed') process.exitCode = 1;

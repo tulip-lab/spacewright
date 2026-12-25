@@ -29,7 +29,8 @@ export async function journalMutation({stateRoot,runId,intent,run,verify}) {
   await durableJson(path,record);
   try {
     const result=await run();
-    record.exitCode=result.code;
+    if (result.acknowledgementUnknown) record.acknowledgementUnknown = true;
+    else record.exitCode=result.code;
     record.status=result.code===0?'attempted_unknown':'failed';
     // A zero exit is only an acknowledgment of the command, not its effect.
     await durableJson(path,record);

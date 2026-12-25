@@ -187,12 +187,12 @@ or exit 9
 set -l unpacked_source "$test_root/unpacked"
 command mkdir -p "$unpacked_source"
 for item in lib config schemas conf.d bin configurator helpers scripts package.json package-lock.json VERSION LICENSE README.md CHANGELOG.md SECURITY.md
-    command cp -R "$package_root/$item" "$unpacked_source/"
+    command cp -Rp "$package_root/$item" "$unpacked_source/"
     or exit 50
 end
 if test -d "$package_root/node_modules/yaml"
     command mkdir -p "$unpacked_source/node_modules"
-    command cp -R "$package_root/node_modules/yaml" "$unpacked_source/node_modules/"
+    command cp -Rp "$package_root/node_modules/yaml" "$unpacked_source/node_modules/"
     or exit 50
 end
 set -l install_args --source-root "$unpacked_source" --prefix "$install_root" --fish-config-root "$fish_root" --bin-root "$bin_root"

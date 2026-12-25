@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.0-alpha.12-dev.20261225.auto-fit.6 — 2026-12-25
+
+- Match WindowServer managed Space IDs with live yabai IDs before dispatch.
+  Previews now check native move capability, including moves to new Spaces.
+- Verify recovery moves with bounded observation and guard cleanup against
+  placement drift. Isolate optional resize failures from independent work.
+- Report pending actions by explicit workspace ownership and include
+  per-workspace status and execution time in transition results.
+
 ## 0.2.0-alpha.12-dev.20261225.auto-fit.5 — 2026-12-25
 
 - Recompile declared size overrides after a display change while checking

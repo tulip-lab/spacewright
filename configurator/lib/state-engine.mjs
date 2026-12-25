@@ -85,6 +85,7 @@ export function normalizeSnapshot(raw = {}, machine = {}) {
   const spaces = (raw.spaces || []).map((space) => ({
     index: number(space.index),
     uuid: String(space.uuid || ''),
+    ...(raw.desktop && space.id != null && { managedId: space.id }),
     display: number(space.display),
     ...(ignoredIndexes.has(number(space.display)) ? { ignoredDisplay: true } : {}),
     label: String(space.label || ''),
@@ -943,6 +944,7 @@ export function buildExecutionPlan(snapshot, desired, comparison, options = {}) 
     ['required_window_missing', 'dia_window_unavailable'].includes(item.code)
     && preparations.some(p=>p.workspaceId===item.workspaceId && p.role===item.role || p.roles?.some(r=>r.workspaceId===item.workspaceId && r.role===item.role))));
   if (orchestration.displayProfile && snapshot.displays.some(display => display.ignored)) blockers.push({ code: 'display_profile_with_ignored_display', severity: 'blocker', message: 'Physical display profiles cannot preserve ignored displays; use mode auto.' });
+  blockers.push(...(options.moveBlockers || []));
   const directlyAffectedWorkspaceIds = new Set(comparison.drifts.filter((item) => item.severity === 'change' && item.workspaceId && !item.code.startsWith('opposite_')).map((item) => item.workspaceId));
   const affectedWorkspaceIds = new Set(directlyAffectedWorkspaceIds);
   if (desired.target.kind === 'mode') {

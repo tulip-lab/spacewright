@@ -6,7 +6,8 @@ import { readJson } from './execution-coordinator.mjs';
 import { confirmationKey, currentDisplayBindings, resolveModeTransition, resolveV3 } from './config-v3.mjs';
 import { readSpaceLabelHints, readVerifiedLayout } from './space-label-history.mjs';
 import { buildDesiredState, buildExecutionPlan, compareState, rebindSnapshotDisplays } from './state-engine.mjs';
-import { desktopStateError } from './discovery.mjs';
+import { checkSpaceMoves, needsSpaceMoveCompatibility, plannedSpaceMoves } from './yabai-space-move.mjs';
+import { desktopStateError, readDesktopStatus } from './discovery.mjs';
 import { readAdaptiveMinimums } from './adaptive-observations.mjs';
 
 import { compileV2 } from './config-v2.mjs';
@@ -113,6 +114,12 @@ export async function planDesktop({ config, runtime, target, snapshot, machine, 
     ...planning, spaceLabelHints, adaptiveMinimums: activeMinimums, adaptiveRetentions,
     sandboxGeometryRetained: [...(sandboxGeometryRetained || []), ...savedReceipts]
   });
-  const plan = buildExecutionPlan(snapshot, desired, comparison, planning);
+  let plan = buildExecutionPlan(snapshot, desired, comparison, planning);
+  if (plan.executable && snapshot.desktop && needsSpaceMoveCompatibility) {
+    const options = { deadline: Date.now() + 2000, signal };
+    const issues = await checkSpaceMoves(snapshot, plannedSpaceMoves(plan),
+      () => readDesktopStatus({ ...options, includeSpaces: true }), options);
+    if (issues.length) plan = buildExecutionPlan(snapshot, desired, comparison, { ...planning, moveBlockers: issues });
+  }
   return { desired, comparison, plan, activeMinimums };
 }

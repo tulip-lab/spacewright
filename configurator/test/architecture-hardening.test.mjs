@@ -893,6 +893,8 @@ test('real Fish backend consumes pinned identities, dry-run is inert and a secon
     const journal=JSON.parse(await readFile(applied.journal,'utf8'));assert.deepEqual(journal.plan.selectedWindows.map(w=>w.id),[10]);assert.ok(journal.effects.some(e=>e.windowId===10));
     const count=(await f.commands()).length;assert.ok(count>0);
     const again=JSON.parse((await f.cli(['run','coding','solo','--json'])).stdout);assert.equal(again.noop,true);assert.equal((await f.commands()).length,count);
+    assert.deepEqual(again.summary.workspaces.map(w => w.status), ['verified']);
+    assert.deepEqual(again.progress.pending, []);
     const recovered=JSON.parse((await f.cli(['recover',applied.runId,'--json'])).stdout);assert.equal(recovered.status,'completed');assert.deepEqual(recovered.restored,[10]);
   } finally {await f.close();}
 });
@@ -910,13 +912,18 @@ for (const scenario of ['fail','ineffective']) test(`apply journals ${scenario} 
   const f=await fixture();try {await f.setData(d=>d[scenario]=true);await assert.rejects(f.cli(['apply','coding','solo','--json']),error=>{const result=JSON.parse(error.stdout);assert.equal(result.status,'failed');return true;});const files=(await readdir(join(f.stateRoot,'runs'))).filter(n=>/^\d+-[a-f0-9]{8}\.json$/.test(n));assert.equal(JSON.parse(await readFile(join(f.stateRoot,'runs',files[0]),'utf8')).status,'failed');}finally{await f.close();}
 });
 
-for (const scenario of ['identity','missing-window','missing-space','reordered-space','ineffective']) test(`recovery verifies ${scenario}`,async()=>{
+for (const scenario of ['identity','missing-window','missing-space','reordered-space','already-on-space','ineffective']) test(`recovery verifies ${scenario}`,async()=>{
   const f=await fixture();try {
     const applied=JSON.parse((await f.cli(['apply','coding','solo','--json'])).stdout);
-    await f.setData(d=>{if(scenario==='identity')d.windows[0].pid++;if(scenario==='missing-window')d.windows=[];if(scenario==='missing-space')d.spaces=[];if(scenario==='reordered-space'){d.spaces[0].index=3;d.windows[0].space=3;}if(scenario==='ineffective')d.ineffective=true;});
+    await f.setData(d=>{if(scenario==='identity')d.windows[0].pid++;if(scenario==='missing-window')d.windows=[];if(scenario==='missing-space')d.spaces=[];if(scenario==='reordered-space'){
+      d.spaces[0].index=3;
+      d.spaces.push({index:1,uuid:'OTHER',display:1,label:'other',type:'float'});
+    }
+    if(scenario==='already-on-space'){d.spaces[0].index=3;d.windows[0].space=3;}if(scenario==='ineffective')d.ineffective=true;});
     let result;try{result=JSON.parse((await f.cli(['recover',applied.runId,'--json'])).stdout);}catch(error){result=JSON.parse(error.stdout);}
-    assert.equal(result.status,scenario==='reordered-space'?'completed':scenario==='ineffective'?'failed':'skipped');
-    if(scenario==='reordered-space')assert.ok((await f.commands()).some(a=>a[3]==='--space'&&a[4]==='3'));
+    assert.equal(result.status,['reordered-space','already-on-space'].includes(scenario)?'completed':scenario==='ineffective'?'failed':'skipped');
+    if(scenario==='reordered-space')assert.equal((await f.commands()).filter(a=>a[3]==='--space'&&a[4]==='3').length,1);
+    if(scenario==='already-on-space')assert.equal((await f.commands()).filter(a=>a[3]==='--space').length,0);
   }finally{await f.close();}
 });
 
@@ -1462,3 +1469,46 @@ for (const required of [true, false]) {
     await assert.rejects(readFile(join(f.stateRoot, 'adaptive-minimums.json')), { code: 'ENOENT' });
   });
 }
+
+test('Auto continues independent placements after an optional size mismatch and defers cleanup', async () => {
+  const config = starterV3();
+  config.apps.reader = { name: 'Reader', match: { appNames: ['Reader'] } };
+  config.workspaces.reader = structuredClone(config.workspaces.coding);
+  Object.assign(config.workspaces.reader, { name: 'Reader', spaceLabel: 'reader' });
+  config.workspaces.reader.windows.editor.app = 'reader';
+  config.workspaces.coding.windows.editor.required = false;
+  const setup = config.hardwareProfiles.mac_mini.setups.single_wide;
+  setup.lanes[0].workspaceOrder.push('reader');
+  setup.workspaceConfigurations.reader = 'wide';
+  config.settings = { cleanupEmptySpaces: 'all' };
+  const f = await fixture(config);
+  try {
+    f.env.SPACEWRIGHT_BANNER_DISABLE = '1';
+    await writeFile(join(f.directory, 'bin', 'sysctl'), '#!/bin/sh\necho Macmini9,1\n', { mode: 0o755 });
+    await writeFile(join(f.stateRoot, 'machine.json'), JSON.stringify({
+      version: 2, hardwareProfile: 'mac_mini', hardwareProfileConfirmed: true,
+      displayBindings: { wide: 'D' }, topologySelections: { 'external:wide': 'single_wide' }
+    }));
+    await f.setData(data => {
+      data.displays[0]['is-built-in'] = false;
+      Object.assign(data.spaces[0], { label: 'coding_wide', 'has-focus': true, 'is-visible': true });
+      data.spaces.push({ uuid: 'READER', index: 2, display: 1, type: 'float', label: 'reader_wide', 'is-visible': false },
+        { uuid: 'EMPTY', index: 3, display: 1, type: 'float', label: '', 'is-visible': false });
+      data.windows.push({ ...data.windows[0], id: 12, app: 'Reader', pid: 102, space: 2 });
+      data.ineffectiveWindowId = 10;
+    });
+    const args = ['mode', 'auto', '--json'];
+    const preview = JSON.parse((await f.cli([...args, '--dry-run'])).stdout);
+    assert.ok(preview.plan.actions.some(a => a.type === 'remove_empty_space'));
+    await assert.rejects(f.cli(args), error => {
+      const result = JSON.parse(error.stdout);
+      assert.equal(result.layoutOutcome, 'partial', error.stderr);
+      assert.deepEqual(result.summary.workspaces.map(w => w.status), ['failed', 'verified']);
+      assert.ok(result.progress.pending.some(a => a.type === 'remove_empty_space'));
+      return true;
+    });
+    const commands = await f.commands();
+    assert.ok(commands.some(a => a[2] === '12' && a[3] === '--grid'));
+    assert.ok(!commands.some(a => a.includes('--destroy')));
+  } finally { await f.close(); }
+});
