@@ -208,9 +208,10 @@ test('recovery writes an independent step journal before restoring windows', asy
   await writeFile(join(fakeBin, 'yabai'), `#!/bin/sh
 if test "$2" = window; then printf '%s\n' "$*" >> "${mutationLog}"; touch "${mutationLog}.done"; exit 0; fi
 case "$3" in
-  --displays) printf '%s\n' '[{"index":1,"uuid":"DISPLAY-PRIMARY","frame":{"x":0,"y":0,"w":1200,"h":900},"is-built-in":true,"spaces":[1]}]' ;;
-  --spaces) printf '%s\n' '[{"index":1,"uuid":"SPACE-ORIGINAL","display":1,"label":"coding_solo","type":"float"}]' ;;
-  --windows) printf '%s\n' '[{"id":10,"pid":${process.pid},"app":"Code","display":1,"space":1,"frame":{"x":10,"y":20,"w":800,"h":700},"can-move":true,"can-resize":true,"is-visible":true}]' ;;
+  --displays) printf '%s\n' '[{"index":1,"uuid":"DISPLAY-PRIMARY","frame":{"x":0,"y":0,"w":1200,"h":900},"is-built-in":true,"spaces":[1,2]}]' ;;
+  --spaces) printf '%s\n' '[{"index":1,"uuid":"SPACE-ORIGINAL","display":1,"label":"coding_solo","type":"float"},{"index":2,"uuid":"SPACE-CURRENT","display":1,"label":"current","type":"float"}]' ;;
+  --windows) space=2; if test -e "${mutationLog}.done"; then space=1; fi
+    printf '%s\n' '[{"id":10,"pid":${process.pid},"app":"Code","display":1,"space":'"$space"',"frame":{"x":10,"y":20,"w":800,"h":700},"can-move":true,"can-resize":true,"is-visible":true}]' ;;
 esac
 `);
   await chmod(join(fakeBin, 'yabai'), 0o755);

@@ -248,7 +248,38 @@ actions sets `noop: true` and records only preflight. Phase timings use the
 apply process's monotonic clock. Shortcut discovery and queueing can add to
 the wall-clock duration seen by the user.
 
+### Native Space moves and partial runs
+
+On Darwin 27.3, a plan that moves windows checks the scripting addition
+handshake and reads the WindowServer Space roster. Existing targets must
+match the yabai UUID, display and positive managed ID. A Space index can
+change during ordering or cleanup. It is never used as a managed ID.
+For new Spaces, preview checks capability against the current display.
+Execution resolves the created UUID and checks its live ID before dispatch.
+Plans without moves do not depend on this backend. A missing or incompatible
+backend blocks affected plans and recovery previews without sending a move.
+
+A command acknowledgement alone cannot verify placement. The executor
+rereads the target and window identity within its confirmation budget.
+An unknown move stops the run. Only an observed optional resize mismatch
+on an existing non-adaptive workspace permits unpinned Auto to continue
+independent placements. Shared owners, global postprocessing, cleanup
+and final focus are deferred in that case. A partial run still returns
+a failure status. Recovery restores eligible windows only. It cannot
+recreate deleted Spaces or undo display profile changes.
+
+Check `summary.workspaces` in the JSON report for placement state, pending
+action counts, warnings and command times. A skipped optional window can
+coexist with overall convergence. Inspect `fullyPlaced` and `layoutIssues`
+separately. Global actions without a workspace remain unassigned.
+
 ### Hardware acceptance
+
+Run `node scripts/check-native-spaces.mjs` on a connected Mac and repeat
+with the installed package root as its first argument. This read-only
+check compares the actual Swift roster with yabai metadata and checks
+the handshake where required. It sends no move commands.
+
 
 On each actual Mac and display combination, use `spacewright setup status`
 and an Auto dry run to confirm the active setup and recovery effects before

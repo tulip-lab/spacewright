@@ -71,15 +71,22 @@ try {
       const discoverPostcondition = ['resize_window','move_window'].includes(intent.type)
         ? () => discover({ displayUuid: intent.targetDisplayUuid, spaceUuid: intent.spaceUuid })
         : () => discover({});
-      const useAddition = intent.type === 'move_window' && needsSpaceMoveCompatibility;
+      const useAddition = intent.type === 'move_window' && needsSpaceMoveCompatibility && Boolean(envelope.desktop);
+      if (useAddition && !Number.isSafeInteger(intent.expectedManagedId)) throw new Error('missing current yabai managed Space ID');
       const desktop = await checkDesktop(useAddition);
-      const move = useAddition && await prepareSpaceMove(desktop, intent, { deadline, signal: abort.signal });
+      const move = useAddition && await prepareSpaceMove(desktop, intent, { deadline, signal: abort.signal, requireNative: true });
       if (move) intent = { ...intent, backend: move.backend, managedId: move.managedId };
       const result=await journalMutation({stateRoot,runId:operationRunId,intent:{...intent,arguments:arguments_,attempted:true},
         run: async () => {
           if (move) {
             await assertExecutionAllowed(stateRoot);
-            return move.run();
+            try { return await move.run(); }
+            catch (error) {
+              if (abort.signal.aborted || error.code !== 'SPACEWRIGHT_TIMEOUT' || Date.now() >= deadline) throw error;
+              // A lost acknowledgement may still mean success. Observe the
+              // exact destination before allowing any further operation.
+              return { code: 0, acknowledgementUnknown: true };
+            }
           }
           try {
             return await runBounded(backend, arguments_, {

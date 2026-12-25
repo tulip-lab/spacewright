@@ -137,7 +137,14 @@ func nativeSpaces(displayUUIDs: [String], mainUUID: String) -> [[String: Any]]? 
         for space in spaces {
             guard let spaceUUID = (space["uuid"] as? String)?.uppercased(), !spaceUUID.isEmpty,
                   seenSpaces.insert(spaceUUID).inserted, let type = space["type"] as? Int else { return nil }
-            roster.append(["uuid": spaceUUID, "displayUuid": uuid, "type": type])
+            var entry: [String: Any] = ["uuid": spaceUUID, "displayUuid": uuid, "type": type]
+            // Keep the UUID roster usable for label recovery even when a move
+            // cannot be authorised. Never substitute the Mission Control index.
+            if let managed = space["ManagedSpaceID"] as? Int, managed > 0,
+               space["id64"] == nil || (space["id64"] as? Int) == managed {
+                entry["managedId"] = managed
+            }
+            roster.append(entry)
         }
     }
     guard seenDisplays == Set(displayUUIDs.map { $0.uppercased() }) else { return nil }

@@ -364,14 +364,19 @@ export async function executePinnedWorkspace(plan,workspaceId,{discover: discove
         const display=displayFor(snapshot,workspace.targetDisplay,uuid);
         if (space.display !== display.index) throw new Error('planned target Space changed display; replan required');
         occupancy?.verifyWorkspace(snapshot, space, display);
-        const intent={type:action.type,windowId:expected.id,identity:expected,spaceUuid:uuid,targetDisplayUuid:display.uuid,recoveryCandidate:current,recoverySpaceUuid:snapshot.spaces.find(s=>s.index===current.space)?.uuid,reversible:true};
+        const intent = { type: action.type, workspaceId: workspace.workspaceId, role: expected.role,
+          windowId: expected.id, identity: expected, spaceUuid: uuid, targetDisplayUuid: display.uuid,
+          expectedManagedId: space.managedId, recoveryCandidate: current,
+          recoverySpaceUuid: snapshot.spaces.find(s => s.index === current.space)?.uuid, reversible: true };
         if(action.type==='move_window') {
+          if (current.space === space.index && current.display === display.index) continue;
           await mutate(['-m','window',String(expected.id),'--space',String(space.index)],intent,s=>{
             const destination=spaceFor(s,uuid,[workspace.label,space.label]);
             const target=displayFor(s,workspace.targetDisplay,uuid);
             const live=s.windows.find(w=>w.id===expected.id);
             if (!sameWindowIdentity(expected,live) || destination.display!==target.index) throw new Error('window or target Space changed during move confirmation');
             if (live.space!==destination.index || live.display!==target.index) return false;
+            if (space.managedId != null && destination.managedId !== space.managedId) throw new Error('native Space identity changed during confirmation');
             occupancy?.checkChange(s, destination, target, expected.id, verifiedWindowFrame(live));
             return true;
           });
@@ -570,6 +575,18 @@ export async function executePinnedCleanup(plan,{discover,mutate,prepareCleanup=
     await prepareCleanup();
     const snapshot=complete(await discover(plan.adaptiveLayouts?.length ? null : {}));
     verifyAdaptiveFinalization(plan, snapshot, createdSpaces);
+    // Recheck the full placement set on each removal. Indices can change
+    // between successive deletions, so bind each window through its UUID.
+    for (const expected of plan.selectedWindows || []) {
+      const workspace = plan.workspaces.find(w => w.workspaceId === expected.workspaceId);
+      const uuid = workspace?.targetSpace?.uuid || createdSpaces[expected.workspaceId];
+      const live = snapshot.windows.find(w => w.id === expected.id);
+      const target = snapshot.spaces.find(s => s.uuid === uuid);
+      if (!uuid || !target || !sameWindowIdentity(expected, live) || live.space !== target.index
+        || live.display !== target.display || uuid === action.spaceUuid) {
+        throw new Error('window placement changed before cleanup; replan required');
+      }
+    }
     const space=spaceFor(snapshot,action.spaceUuid,[action.label]);
     const display=snapshot.displays.find(d=>d.uuid===action.displayUuid);
     if(!display || space.display!==display.index)throw new Error('cleanup display changed; replan required');
