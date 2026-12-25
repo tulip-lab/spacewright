@@ -167,13 +167,16 @@ function validateLayout(node, path, roles, errors, usedRoles, seen = new Set()) 
       else if (usedRoles.has(region.role)) errors.push(`${path}.regions[${index}].role places window role "${region.role}" more than once`);
       else usedRoles.add(region.role);
       const regionPath = `${path}.regions[${index}]`;
-      rejectUnknown(region, new Set(['role', 'grid', 'move_abs', 'resize_abs', 'fit', 'overlapWith', 'expandWhenAbsent']), regionPath, errors);
+      rejectUnknown(region, new Set(['role', 'grid', 'move_abs', 'resize_abs', 'fit', 'overlapWith', 'tileMany', 'expandWhenAbsent']), regionPath, errors);
       const hasGrid = typeof region.grid === 'string' && /^[0-9]+:[0-9]+:[0-9]+:[0-9]+:[0-9]+:[0-9]+$/.test(region.grid);
       const hasAbsolute = typeof region.move_abs === 'string' || typeof region.resize_abs === 'string';
       if (!hasGrid && !hasAbsolute) errors.push(`${path}.regions[${index}] must define grid or absolute geometry`);
       if (region.overlapWith !== undefined && (!Array.isArray(region.overlapWith)
         || region.overlapWith.some(role => role === region.role || !node.regions.some(other => other.role === role)))) {
         errors.push(`${regionPath}.overlapWith must name other roles in this canvas`);
+      }
+      if (region.tileMany && (!hasGrid || hasAbsolute || region.fit?.group || region.fit?.fallbackGrid || region.fit?.aspectRatio)) {
+        errors.push(`${regionPath}.tileMany needs a grid without absolute, fallback, group or aspect settings`);
       }
       const expansion = region.expandWhenAbsent;
       if (expansion && (!hasGrid || hasAbsolute || region.fit?.group || !Array.isArray(expansion.roles)
@@ -184,7 +187,7 @@ function validateLayout(node, path, roles, errors, usedRoles, seen = new Set()) 
         const fit = region.fit;
         if (!object(fit)) errors.push(`${regionPath}.fit must be an object`);
         else {
-          rejectUnknown(fit, new Set(['minWidth', 'minHeight', 'fallbackGrid', 'group', 'aspectRatio']), `${regionPath}.fit`, errors);
+          rejectUnknown(fit, new Set(['minWidth', 'minHeight', 'fallbackGrid', 'growWithin', 'group', 'aspectRatio']), `${regionPath}.fit`, errors);
           const minimums = [fit.minWidth, fit.minHeight].filter(value => value !== undefined);
           if (!minimums.length || minimums.some(value => !Number.isSafeInteger(value) || value < 1)) {
             errors.push(`${regionPath}.fit must define a positive integer minWidth or minHeight`);
@@ -192,6 +195,16 @@ function validateLayout(node, path, roles, errors, usedRoles, seen = new Set()) 
           if (fit.fallbackGrid !== undefined && (typeof fit.fallbackGrid !== 'string'
             || !/^[1-9][0-9]*:[1-9][0-9]*:[0-9]+:[0-9]+:[0-9]+:[0-9]+$/.test(fit.fallbackGrid))) {
             errors.push(`${regionPath}.fit.fallbackGrid must be a grid with positive rows and columns`);
+          }
+          if (fit.growWithin !== undefined && (!hasGrid || hasAbsolute || fit.aspectRatio || fit.group || fit.fallbackGrid
+            || !/^[1-9][0-9]*:[1-9][0-9]*:[0-9]+:[0-9]+:[1-9][0-9]*:[1-9][0-9]*$/.test(fit.growWithin))) {
+            errors.push(`${regionPath}.fit.growWithin requires an ungrouped grid without absolute, aspect or fallback geometry`);
+          }
+          if (typeof fit.growWithin === 'string') {
+            const [rows, cols, x, y, width, height] = fit.growWithin.split(':').map(Number);
+            if (![rows, cols, x, y, width, height].every(Number.isSafeInteger) || x + width > cols || y + height > rows) {
+              errors.push(`${regionPath}.fit.growWithin must be inside the display`);
+            }
           }
           if (fit.group !== undefined && (!id(fit.group) || !fit.fallbackGrid || !hasGrid || hasAbsolute)) {
             errors.push(`${regionPath}.fit.group requires a group id, grid and fallbackGrid without absolute geometry`);
@@ -239,7 +252,7 @@ export function validateV2(config) {
   if (config.profiles != null && !object(config.profiles)) errors.push('profiles must be an object');
   if (config.rules != null && !Array.isArray(config.rules)) errors.push('rules must be an array');
   if (config.settings != null && !object(config.settings)) errors.push('settings must be an object');
-  rejectUnknown(config.settings, new Set(['executionBudgets', 'eventAutomationEnabled', 'cleanupEmptySpaces', 'tallTopPercent', 'topologyStableSamples', 'topologyCooldownSeconds']), 'settings', errors);
+  rejectUnknown(config.settings, new Set(['executionBudgets', 'eventAutomationEnabled', 'cleanupEmptySpaces', 'expansionShellBundleIds', 'respectModeOwnership', 'tallTopPercent', 'topologyStableSamples', 'topologyCooldownSeconds']), 'settings', errors);
 
   if (config.aiProviders != null && !object(config.aiProviders)) errors.push('aiProviders must be an object');
   if (config.aiRouting != null && !object(config.aiRouting)) errors.push('aiRouting must be an object');
@@ -320,17 +333,25 @@ export function validateV2(config) {
   const appAliases = new Map();
   for (const [appId, app] of Object.entries(config.apps)) {
     rejectUnknown(app, new Set(['name', 'match']), `apps.${appId}`, errors);
-    rejectUnknown(app?.match, new Set(['appNames', 'bundleIds']), `apps.${appId}.match`, errors);
+    rejectUnknown(app?.match, new Set(['appNames', 'bundleIds', 'requireBundleId']), `apps.${appId}.match`, errors);
     if (!id(appId)) errors.push(`apps.${appId} has an invalid id`);
     if (!app?.name?.trim()) errors.push(`apps.${appId}.name is required`);
     if (!Array.isArray(app?.match?.appNames) || !app.match.appNames.length || app.match.appNames.some((name) => typeof name !== 'string' || !name.trim())) {
       errors.push(`apps.${appId}.match.appNames must contain at least one name`);
     }
+    if (app?.match?.requireBundleId && !app.match.bundleIds?.length) errors.push(`apps.${appId}.match.requireBundleId needs bundleIds`);
     if (app?.match?.bundleIds != null && (!Array.isArray(app.match.bundleIds) || app.match.bundleIds.some((bundleId) => typeof bundleId !== 'string' || !bundleId.trim()))) errors.push(`apps.${appId}.match.bundleIds must be an array of non-empty strings`);
     for (const name of app?.match?.appNames || []) {
       const normalized = name.toLocaleLowerCase();
-      if (appAliases.has(normalized) && appAliases.get(normalized) !== appId) warnings.push(`apps.${appId}.match.appNames shares “${name}” with apps.${appAliases.get(normalized)}`);
-      else appAliases.set(normalized, appId);
+      const previous = appAliases.get(normalized) || [];
+      for (const otherId of previous) {
+        const other = config.apps[otherId].match;
+        const separated = app.match.requireBundleId && other.requireBundleId
+          && Array.isArray(app.match.bundleIds) && Array.isArray(other.bundleIds)
+          && !app.match.bundleIds.some(bundle => other.bundleIds.includes(bundle));
+        if (!separated && otherId !== appId) warnings.push(`apps.${appId}.match.appNames shares “${name}” with apps.${otherId}`);
+      }
+      appAliases.set(normalized, [...previous, appId]);
     }
   }
   for (const [roleId, role] of Object.entries(config.displayRoles)) {
@@ -546,8 +567,9 @@ export function remapTallLayout(actions, topPercent = 50) {
     if (!action.grid) return action;
     const fallbackGrid = action.fit?.fallbackGrid && (groups.get(action.fit.group)?.[index]
       || remapTallGrid(action.fit.fallbackGrid, topPercent));
+    const growWithin = action.fit?.growWithin && remapTallGrid(action.fit.growWithin, topPercent);
     const expansion = action.expandWhenAbsent;
-    return { ...action, grid: grids[index], ...(fallbackGrid ? { fit: { ...action.fit, fallbackGrid } } : {}),
+    return { ...action, grid: grids[index], ...(growWithin ? { fit: { ...action.fit, growWithin } } : {}), ...(fallbackGrid ? { fit: { ...action.fit, fallbackGrid } } : {}),
       ...(expansion ? { expandWhenAbsent: { ...expansion, grid: remapTallGrid(expansion.grid, topPercent) } } : {}) };
   });
 }

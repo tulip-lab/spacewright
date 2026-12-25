@@ -1,5 +1,6 @@
 import { sameWindowIdentity } from './recovery.mjs';
 import { executionCensus } from './window-policy.mjs';
+import { MISSION_CONTROL_ACTIVE } from './discovery.mjs';
 
 const settingNames = ['top_padding', 'bottom_padding', 'left_padding', 'right_padding', 'window_gap'];
 const sorted = values => [...values].sort();
@@ -219,7 +220,24 @@ export function assertRecoveryContinuity(checkpoint, snapshot) {
 
 // All commands, writes and waits are supplied by the lease-owning caller. This
 // module never bypasses cancellation, total deadlines or the operation journal.
-export async function recoverYabai({ discover, query, mutate, persist, check, consume, resume, expectedSnapshot,
+export async function recoverYabai({ waitForOverviewExit, ...operations }) {
+  if (!waitForOverviewExit || operations.resume) return restoreYabai(operations);
+  let checkpoint;
+  try {
+    return await restoreYabai({ ...operations, persist: async value => {
+      await operations.persist(value);
+      checkpoint = structuredClone(value);
+    } });
+  } catch (error) {
+    if (error.code !== MISSION_CONTROL_ACTIVE || !['restart_attempted', 'restoring'].includes(checkpoint?.status)) throw error;
+    // Only this lease's durable checkpoint can be retried. Starting over
+    // from discovery rechecks identities before using any Space index.
+    await waitForOverviewExit();
+    return restoreYabai({ ...operations, resume: checkpoint });
+  }
+}
+
+async function restoreYabai({ discover, query, mutate, persist, check, consume, resume, expectedSnapshot,
   shouldRestart = () => true, delay = ms => new Promise(resolve => setTimeout(resolve, ms)) }) {
   let checkpoint = resume;
   const checkedDiscovery = async () => { await check(); const value = await discover(); await check(); return value; };

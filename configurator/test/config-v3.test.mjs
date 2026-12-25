@@ -16,7 +16,8 @@ import {
   topologyKey,
   validateV3
 } from '../lib/config-v3.mjs';
-import { starterConfig } from '../lib/config-v2.mjs';
+import { compileV2, starterConfig } from '../lib/config-v2.mjs';
+import { buildDesiredState, compareState, normalizeSnapshot } from '../lib/state-engine.mjs';
 import { detectMacHardware } from '../lib/hardware-detection.mjs';
 
 const snapshot = (displays) => ({ unavailable: false, displays });
@@ -333,6 +334,37 @@ test('the same confirmed Sidecar can rotate and retain its own lane', () => {
   assert.throws(() => resolveV3(config, { machine: local, snapshot: snapshot([wide, { ...sidecar, uuid: 'OTHER' }]) }), /confirmation/);
 });
 
+test('v3 canvas checks app minimums against usable grid bounds before a resize', () => {
+  const config = starterV3();
+  const variant = config.workspaces.coding.configurations.laptop;
+  config.apps.code.minimumWindowSize = { minWidth: 680, minHeight: 503 };
+  variant.layout = { type: 'canvas', regions: [{ role: 'editor', grid: '1:2:0:0:1:1' }] };
+  const local = { displayBindings: { primary: 'D' } };
+  const snapshot = normalizeSnapshot({
+    displays: [{ index: 1, uuid: 'D', frame: { x: -1278, y: 0, w: 1278, h: 1704 },
+      gridGeometry: { frame: { x: -1278, y: 31, w: 1278, h: 1673 },
+        padding: { left: 4, right: 4, top: 4, bottom: 4 }, gap: 4 } }],
+    spaces: [{ index: 1, uuid: 'S', display: 1, label: variant.spaceLabel, type: 'float' }],
+    windows: [{ id: 10, app: 'Code', display: 1, space: 1, 'can-move': true, 'can-resize': true,
+      frame: { x: -1274, y: 35, w: 680, h: 814 } }]
+  }, local);
+  const inspect = () => {
+    const v2 = projectSetupToV2(config, 'macbook', 'built_in');
+    const desired = buildDesiredState(v2, compileV2(v2), { kind: 'workspace', id: 'coding', mode: 'solo' });
+    local.displayBindings = { [desired.workspaces[0].displayRole]: 'D' };
+    return compareState(snapshot, desired, local);
+  };
+  const problem = inspect().drifts.find(item => item.code === 'window_region_too_small');
+  assert.equal(problem.severity, 'blocker');
+  assert.equal(problem.expected.w, 633);
+  assert.equal(variant.layout.regions[0].fit, undefined);
+  config.workspaces.coding.windows.editor.required = false;
+  const optional = inspect();
+  assert.equal(optional.drifts.find(item => item.code === 'window_region_too_small').severity, 'warning');
+  assert.deepEqual(optional.matches.find(item => item.role === 'editor').retainedWindowIds, [10]);
+  assert.ok(!optional.drifts.some(item => item.code === 'window_geometry_mismatch'));
+});
+
 test('v3 expands shared app minimums and reports only enabled unplaced roles by configuration', () => {
   const config = starterV3();
   const workspace = config.workspaces.coding;
@@ -358,4 +390,59 @@ test('v3 expands shared app minimums and reports only enabled unplaced roles by 
   assert.ok(!validateV3(config).warnings.some(message => message.includes('configurations.laptop')));
   layout.regions[0].fit.minimumFrom = 'missing';
   assert.ok(validateV3(config).errors.some(message => message.includes('app without minimumWindowSize')));
+});
+
+test('settled display profiles project the same declared size variant as Auto and reject policy changes', async () => {
+  const { preparedDisplayContext, resolvePlanContext } = await import('../lib/live-plan.mjs');
+  const config = starterV3();
+  const setup = config.hardwareProfiles.mac_mini.setups.wide_tall;
+  setup.lanes[0].workspaceOrder = [];
+  setup.lanes[1].workspaceOrder = ['coding'];
+  config.workspaces.coding.configurations.compact = { layout: { type: 'canvas',
+    regions: [{ role: 'editor', grid: '2:1:0:0:1:1', fit: { minWidth: 400, growWithin: '1:1:0:0:1:1' } }] } };
+  setup.workspaceSizeOverrides = { coding: [{ configuration: 'compact', maxWidth: 1200 }] };
+  const savedMachine = machine('mac_mini', { wide: 'W', tall: 'T' }, {
+    topologySelections: { 'external:tall+external:wide': 'wide_tall' } });
+  const screen = snapshot([{ index: 1, uuid: 'W', frame: { x: 0, y: 0, w: 1920, h: 1080 } },
+    { index: 2, uuid: 'T', frame: { x: -1080, y: 0, w: 1080, h: 1440 } }]);
+  const initial = { portableConfig: config, savedMachine, ...resolvePlanContext(config, {
+    machine: savedMachine, snapshot: screen, displayTransition: true, target: { kind: 'mode', id: 'wide', mode: 'wide' }
+  }) };
+  const auto = resolvePlanContext(config, { machine: savedMachine, snapshot: screen, target: { kind: 'mode', id: 'auto' } });
+  const prepared = preparedDisplayContext(initial, screen, {});
+  assert.notDeepEqual(prepared.runtime, initial.runtime);
+  assert.deepEqual(prepared.config, auto.config);
+  assert.deepEqual(prepared.runtime, auto.runtime);
+  config.workspaces.coding.configurations.compact.activation = {type: 'windowPresent', role: 'editor'};
+  assert.throws(() => preparedDisplayContext(initial, screen, {}), /scope changed/);
+});
+
+test('all-workspace shortcut fragments keep a single binding across confirmed setups', () => {
+  const config = starterV3();
+  config.workspaces.agenda = structuredClone(config.workspaces.coding);
+  config.workspaces.agenda.spaceLabel = 'agenda';
+  config.shortcuts = [{ id: 'agenda', keys: { modifiers: ['alt'], key: 'd' },
+    action: { type: 'activateWorkspace', workspace: 'agenda' } }];
+  const resolution = { v2: projectSetupToV2(config, 'mac_mini', 'wide_tall') };
+  assert.doesNotMatch(compileSkhdV3(config, resolution), /workspace agenda/);
+  config.settings = { ...config.settings, allWorkspaceShortcuts: true };
+  assert.match(compileSkhdV3(config, resolution), /workspace agenda/);
+});
+
+test('display preparation reuses only the same confirmed Sidecar after rotation', async () => {
+  const { preparedDisplayContext, resolvePlanContext } = await import('../lib/live-plan.mjs');
+  const config = starterV3();
+  const savedMachine = machine('mac_mini', { wide: 'W', sidecar: 'S' }, {
+    topologySelections: { 'external:wide+sidecar:wide': 'wide_sidecar' },
+    displayKinds: { S: 'sidecar', X: 'sidecar' }
+  });
+  const screen = snapshot([{ index: 1, uuid: 'W', frame: { x: 0, y: 0, w: 1920, h: 1080 } },
+    { index: 2, uuid: 'S', frame: { x: -1194, y: 0, w: 1194, h: 834 } }]);
+  const initial = { portableConfig: config, savedMachine, ...resolvePlanContext(config, {
+    machine: savedMachine, snapshot: screen, displayTransition: true, target: { kind: 'mode', id: 'wide', mode: 'wide' }
+  }) };
+  screen.displays[1].frame = { x: -834, y: 0, w: 834, h: 1194 };
+  assert.equal(preparedDisplayContext(initial, screen, {}).resolution.topologyKey, 'external:wide+sidecar:tall');
+  screen.displays[1].uuid = 'X';
+  assert.throws(() => preparedDisplayContext(initial, screen, {}), /confirmation/);
 });

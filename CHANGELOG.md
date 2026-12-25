@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.0-alpha.12-dev.20261225.auto-fit.5 — 2026-12-25
+
+- Recompile declared size overrides after a display change while checking
+  physical bindings, window selections, ownership and execution scope.
+- Add bounded canvas resizing, grouped column balancing, multi-window tiling,
+  and exposed-area diagnostics. Report retained windows and partial layouts.
+- Support strict application identities, shared ownership across shortcuts,
+  and generated bindings for workspaces used on other confirmed setups.
+- Preserve native Space moves, app recovery and configured document splits.
+  Detect laptop panels and reject transient geometry during Space swipes.
+- Preserve executable bits on installation and verify legacy display context
+  during paired upgrades and rollback.
+
 ## 0.2.0-alpha.12-dev.20261015.4 — 2026-10-15
 
 - Keep stale, unselectable optional app surfaces as non-blocking missing-window

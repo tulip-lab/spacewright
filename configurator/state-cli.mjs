@@ -3,27 +3,28 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { constants, existsSync } from 'node:fs';
-import { access, stat, readFile, readdir, rm } from 'node:fs/promises';
+import { access, stat, readFile, rm } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { buildExecutionPlan, captureWorkspace, compareState, layoutIssues, summarizeComparison } from './lib/state-engine.mjs';
 import { validateV2 } from './lib/config-v2.mjs';
 import { describeDisplays, resolveV3, topologyKey, validateV3 } from './lib/config-v3.mjs';
+import { needsSpaceMoveCompatibility, prepareSpaceMove } from './lib/yabai-space-move.mjs';
 import { restoreWindow, sameWindowIdentity,recoveryCandidates } from './lib/recovery.mjs';
-import { buildIdentity, hash, stableRead } from './lib/config-store.mjs';
-import { MISSION_CONTROL_ACTIVE, MISSION_CONTROL_EXIT, YABAI_QUERY_TIMEOUT_EXIT, discoveryFailure, desktopStateError, discoverSpaceMetadata, discoverFocusState, discoverState, readDesktopStatus, waitForDesktopReady } from './lib/discovery.mjs';
+import { atomicText, buildIdentity, generationDocument, hash, stableRead, verifyRuntimeDocument, withConfigurationWrite } from './lib/config-store.mjs';
+import { MISSION_CONTROL_ACTIVE, MISSION_CONTROL_EXIT, YABAI_QUERY_TIMEOUT_EXIT, discoveryFailure, desktopStateError, discoverDisplays, discoverSpaceMetadata, discoverFocusState, discoverState, readDesktopStatus, waitForDesktopReady } from './lib/discovery.mjs';
 import { YABAI_MUTATION_TIMEOUT_EXIT, acquireExecution, runBounded, sleep, assertExecutionAllowed } from './lib/execution-coordinator.mjs';
 import { durableJson, operationRecords, journalMutation } from './lib/operation-journal.mjs';
 import { consumeBudget } from './lib/execution-budget.mjs';
 import { detectMacHardware } from './lib/hardware-detection.mjs';
-import { planDesktop, resolvePlanContext } from './lib/live-plan.mjs';
+import { pendingServiceRecovery, planDesktop, preparedDisplayContext, resolvePlanContext } from './lib/live-plan.mjs';
 import { rememberVerifiedLayout } from './lib/space-label-history.mjs';
 import { assertReplanSelections, WINDOWS_CHANGED, WINDOWS_CHANGED_EXIT } from './lib/window-policy.mjs';
 import { assertWorkspaceSpaceContinuity } from './lib/finalization-policy.mjs';
 import { assertCurrentSpaceMetadata, assertNativeSpaceRoster, assertYabaiUnresponsive, createLabelCheckpoint, labelRecoveryPreview, recoverUnresponsiveYabai,
   recoverYabai, recoveryPreview } from './lib/yabai-recovery.mjs';
-import { ADAPTIVE_MINIMUM_EXIT } from './lib/adaptive-layout.mjs';
+import { ADAPTIVE_MINIMUM_EXIT, adaptiveArea } from './lib/adaptive-layout.mjs';
 import { sameAdaptiveWindowIdentity } from './lib/adaptive-observations.mjs';
 import { AX_UNAVAILABLE_EXIT, optionalAxRecoveryWindows } from './lib/adapter-preparation.mjs';
 
@@ -104,7 +105,7 @@ async function context(target, waitForDesktop = false, recoverDiscovery) {
     || resolved.resolution.hardwareProfileId !== flags['expected-hardware-profile'])) {
     throw new Error('current display setup changed; invoke the shortcut again to replan');
   }
-  return { ...resolved, portableConfig, configFile, source, savedMachine: machine };
+  return { ...resolved, portableConfig, configFile, source, hardware, savedMachine: machine };
 }
 
 function parseTarget(values = positional) {
@@ -169,7 +170,14 @@ function printPlan(plan, comparison) {
   console.log(`snapshot=${plan.snapshotId}`);
   console.log(`status=${plan.executable ? 'executable' : 'blocked'} ${summarizeComparison(comparison)}`);
   for (const blocker of plan.blockers) console.log(`BLOCK   ${describeBlocker(blocker)}`);
-  for (const warning of plan.warnings) console.log(`WARN    ${warning.code} ${warning.workspaceId || ''} ${warning.role || warning.roles?.join(' / ') || ''}`.trimEnd());
+  for (const warning of plan.warnings) {
+    const details = warning.message || [warning.workspaceId, warning.role || warning.roles?.join(' / '),
+      warning.rejectedReasons?.join(', ') || warning.reason].filter(Boolean).join(' ');
+    console.log(`WARN    ${warning.code} ${details}`.trimEnd());
+  }
+  for (const item of comparison?.visibility || []) {
+    if (item.visiblePercent === 0) console.log(`WARN    ${item.workspaceId}/${item.role} currently covered by ${item.coveringIds.join(', ')}`);
+  }
   if (plan.optionalAxRecovery) {
     const apps = [...new Set(plan.optionalAxRecovery.windows.map(window => window.app))].join(', ');
     console.log(`RECOVER one guarded yabai restart if window references remain unavailable after observation: ${apps}`);
@@ -178,7 +186,7 @@ function printPlan(plan, comparison) {
     console.log(`LAYOUT  ${layout.workspaceId} ${layout.candidate || 'unavailable'} on ${layout.area.w}×${layout.area.h}`);
     for (const item of layout.rejected) console.log(item.needed ? `        ${item.id} needs ${item.needed.w}×${item.needed.h}` : `        ${item.id} blocked by ${item.message}`);
   }
-  if (!plan.actions.length) console.log('OK      no changes required');
+  if (plan.executable && !plan.actions.length) console.log('OK      no changes required');
   for (const [index, action] of plan.actions.entries()) {
     const subject = action.workspaceId
       || action.mode
@@ -264,12 +272,53 @@ for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => {
   if(executionLease)void executionLease.cancel().catch(error=>process.stderr.write(`cancellation state write failed: ${error.message}\n`));
 });
 
-async function assertSavedConfiguration(initial) {
+async function assertSavedConfiguration(initial, options) {
   assertNotCancelled();
   if ((existsSync(v3ConfigFile) ? v3ConfigFile : v2ConfigFile) !== initial.configFile) throw new Error('active configuration changed during execution; replan required');
-  const currentConfig = await stableRead(initial.configFile, machineFile);
+  const currentConfig = await stableRead(initial.configFile, machineFile, options);
   if (currentConfig.source !== initial.source) throw new Error('configuration changed during execution; replan required');
   if (JSON.stringify(currentConfig.machine) !== JSON.stringify(initial.savedMachine || initial.machine)) throw new Error('machine generation changed during execution; replan required');
+}
+
+async function refreshAutoRuntime(initial) {
+  const { portableConfig, savedMachine: machine, hardware, source } = initial;
+  const path = join(configRoot, 'generated', 'runtime.json');
+  // Use the same raw display fields as config-status, before snapshot normalization.
+  const snapshot = await discoverDisplays({
+    deadline: Math.min(executionDeadline, Date.now() + 5000), signal: cancellation.signal
+  });
+  if (snapshot.unavailable) throw new Error(snapshot.message);
+  const inventory = displays => displays.map(({ uuid, index, frame, ...display }) =>
+    [uuid, index, frame.x, frame.y, frame.w, frame.h, display.builtIn ?? display['is-built-in'] ?? false])
+    .sort((a, b) => a[1] - b[1]);
+  if (hash(inventory(snapshot.displays)) !== hash(inventory(initial.snapshot.displays))) {
+    throw new Error('display configuration changed before Auto compilation; replan required');
+  }
+  const resolution = { machine, hardware, snapshot };
+  const expected = generationDocument(portableConfig, resolution, source);
+  const current = async () => {
+    const runtime = await readJson(path, null).catch(error => {
+      if (error instanceof SyntaxError) return null;
+      throw error;
+    });
+    return verifyRuntimeDocument(runtime, expected).ok;
+  };
+  if (await current()) {
+    await assertSavedConfiguration(initial);
+    return 'current';
+  }
+  return withConfigurationWrite(configRoot, async transaction => {
+    await assertSavedConfiguration(initial, { ownedWrite: true });
+    if (await current()) return 'current';
+    const runtime = expected;
+    await assertCurrentDesktop(initial.snapshot);
+    await assertSavedConfiguration(initial, { ownedWrite: true });
+    await assertExecutionAllowed(stateRoot, executionLease.env);
+    assertNotCancelled();
+    transaction.beginWrite();
+    await atomicText(path, `${JSON.stringify(runtime, null, 2)}\n`);
+    return 'refreshed';
+  }, { trackWrites: true });
 }
 
 function assertLayoutContext(initial, snapshot, effects) {
@@ -382,9 +431,10 @@ function assertDisplayPhaseContinuity(initial, next) {
     spaceUuid: value.snapshot.spaces.find(s => s.index === w.space)?.uuid,
     displayUuid: value.snapshot.displays.find(d => d.index === w.display)?.uuid })).sort((a,b) => a.id-b.id);
   if (JSON.stringify(census(initial)) !== JSON.stringify(census(next))) throw new Error('window census or ownership changed during display preparation');
-  if (JSON.stringify(initial.desired.workspaces) !== JSON.stringify(next.desired.workspaces)
+  const scope = value => value.desired.workspaces.map(({ layout, adaptiveLayout, ...workspace }) => workspace);
+  if (JSON.stringify(scope(initial)) !== JSON.stringify(scope(next))
     || JSON.stringify(initial.desired.contextualApps) !== JSON.stringify(next.desired.contextualApps)
-    || next.plan.configDigest !== initial.plan.configDigest) throw new Error('execution scope changed during display preparation');
+    || (!initial.resolution && next.plan.configDigest !== initial.plan.configDigest)) throw new Error('execution scope changed during display preparation');
 }
 
 async function replanAfterDisplay(initial, target) {
@@ -404,19 +454,12 @@ async function replanAfterDisplay(initial, target) {
     const signature = JSON.stringify(snapshot.displays.map(d => ({ uuid:d.uuid,index:d.index,frame:d.frame,gridGeometry:d.gridGeometry,builtIn:d.builtIn })).sort((a,b) => a.uuid.localeCompare(b.uuid)));
     stableSamples = signature === previous ? stableSamples + 1 : 1;
     previous = signature;
-    const next = await livePlan(target, { ...initial, displayPrepared: true }, snapshot);
-    assertDisplayPhaseContinuity(initial, next);
-    if (!next.plan.executable) throw new Error(`layout after display preparation is blocked: ${next.plan.blockers.map(describeBlocker).join('; ')}`);
     if (stableSamples >= Math.max(2, initial.config.settings?.topologyStableSamples || 3)) {
-      if (initial.resolution) {
-        const hardware = await detectMacHardware({ deadline, signal: cancellation.signal });
-        const resolution = resolveV3(initial.portableConfig, { machine: initial.savedMachine, hardware, snapshot });
-        if (resolution.hardwareProfileId !== initial.resolution.hardwareProfileId || resolution.setupId !== initial.resolution.setupId
-          || resolution.topologyKey !== initial.resolution.topologyKey
-          || JSON.stringify(resolution.displayBindings) !== JSON.stringify(initial.resolution.displayBindings)) {
-          throw new Error('hardware setup changed during display preparation; confirmation required');
-        }
-      }
+      const hardware = initial.resolution ? await detectMacHardware({ deadline, signal: cancellation.signal }) : null;
+      const prepared = preparedDisplayContext(initial, snapshot, hardware);
+      const next = await livePlan(target, prepared, prepared.snapshot);
+      assertDisplayPhaseContinuity(initial, next);
+      if (!next.plan.executable) throw new Error(`layout after display preparation is blocked: ${next.plan.blockers.map(describeBlocker).join('; ')}`);
       await assertSavedConfiguration(initial);
       return next;
     }
@@ -431,14 +474,8 @@ function serviceCheckpointFile(runId) {
 }
 
 async function assertNoPendingServiceRecovery() {
-  const directory = join(stateRoot,'service-recovery');
-  const names = await readdir(directory).catch(error=>{if(error.code==='ENOENT')return [];throw error;});
-  for (const name of names.filter(name=>/^[0-9]+-[a-f0-9]{8}\.json$/.test(name))) {
-    const checkpoint = await readJson(join(directory,name),null);
-    if (!checkpoint || !['saved','completed'].includes(checkpoint.status)) {
-      throw new Error(`unfinished yabai recovery; restore Space metadata before layout: spacewright repair-yabai --resume=${name.slice(0,-5)}`);
-    }
-  }
+  const pending = await pendingServiceRecovery(stateRoot);
+  if (pending) throw Object.assign(new Error(pending.message), { code: pending.code });
 }
 
 async function probeYabai(onChild) {
@@ -492,7 +529,7 @@ async function checkAutomaticRecoverySetup(checkpoint, baseline) {
   resolveV3(baseline.config, { machine: baseline.machine, hardware, snapshot: { displays } });
 }
 
-async function repairYabai(runId, machine, { resume, coldCheckpoint, expectedSnapshot, shouldRestart, beforeCommand = async () => {}, beforeRestart } = {}) {
+async function repairYabai(runId, machine, { resume, coldCheckpoint, expectedSnapshot, shouldRestart, beforeCommand = async () => {}, beforeRestart, waitForOverviewExit } = {}) {
   const checkpointFile = serviceCheckpointFile(resume || runId);
   const saved = resume ? await readJson(checkpointFile, null) : null;
   if (resume && !saved) throw new Error('yabai recovery checkpoint not found');
@@ -548,7 +585,7 @@ async function repairYabai(runId, machine, { resume, coldCheckpoint, expectedSna
         }
       });
     } else {
-      result = await recoverYabai({ ...operations, resume: saved, expectedSnapshot, shouldRestart,
+      result = await recoverYabai({ ...operations, resume: saved, expectedSnapshot, shouldRestart, waitForOverviewExit,
         query:async args => { const result = await run(args); if(result.code) throw new Error(result.stderr || 'yabai settings query failed'); return result.stdout; }
       });
     }
@@ -601,6 +638,26 @@ function layoutProgress(journal, plan, currentPlan) {
     .filter(item => currentPlan || !journal.effects.some(effect => effect.status === 'verified_success'
       && placements.has(item.type) && effect.type === item.type && effect.windowId === item.windowId)).map(describe);
   return { confirmed, unconfirmed, pending, pendingBasis: currentPlan ? 'live_verification' : 'planned_actions' };
+}
+
+function executionSummary(journal) {
+  const comparison = journal.verification || journal.comparison;
+  const drifts = comparison?.drifts || [];
+  const selected = new Set(comparison?.matches.flatMap(match => match.selectedWindowIds || []));
+  return {
+    displays: journal.before?.displays.length,
+    selectedWindows: selected.size,
+    retainedWindows: new Set(comparison?.matches.flatMap(match => match.retainedWindowIds || [])).size,
+    fullyPlaced: journal.status === 'completed' && journal.verification?.converged === true
+      && !journal.layoutIssues.some(issue => ['skipped', 'occluded', 'constrained'].includes(issue.kind)),
+    verified: journal.status === 'completed' && journal.verification?.converged === true,
+    recovery: journal.serviceRecovery?.status,
+    inactive: drifts.filter(item => item.code === 'workspace_inactive').map(item => item.workspaceId),
+    unavailable: drifts.filter(item => item.code === 'optional_window_missing' && item.rejectedReasons?.length)
+      .map(({ workspaceId, role, rejectedReasons }) => ({ workspaceId, role, reasons: rejectedReasons })),
+    fallbacks: journal.layoutIssues.filter(issue => issue.kind === 'fallback').length,
+    skipped: journal.layoutIssues.filter(issue => issue.kind === 'skipped').length
+  };
 }
 
 async function applyPlan(target) {
@@ -739,6 +796,7 @@ async function applyPlan(target) {
   };
   const terminal = () => ({
     ...reference, status: journal.status, phase: journal.phase, exitCode: journal.exitCode, error: journal.error,
+    summary: executionSummary(journal),
     errorCode: journal.errorCode, layoutOutcome: journal.layoutOutcome, layoutIssues: journal.layoutIssues,
     progress: journal.progress, ...(journal.interruptions && { interruptions: journal.interruptions }),
     ...(journal.windowChange && { windowChange: journal.windowChange }),
@@ -781,6 +839,10 @@ async function applyPlan(target) {
       return { ...reference, ...expired, phase: journal.phase, status: journal.status, plan: initial.plan, comparison: initial.comparison };
     }
     if (!initial.plan.executable) throw new Error(`plan ${initial.plan.planId} is blocked: ${initial.plan.blockers.map(describeBlocker).join(', ')}`);
+    if (target.kind === 'mode' && initial.resolution && !flags['mode-transition']
+      && (initial.automatic || flags['expected-topology'])) {
+      journal.compiledRuntime = await refreshAutoRuntime(initial);
+    }
     if (!initial.plan.actions.length) {
       journal.status='completed';journal.noop = true;finishRun();journal.plan=initial.plan;journal.after=initial.snapshot;journal.verification=initial.comparison;
       await atomicWrite(journalFile,journal);
@@ -848,6 +910,10 @@ async function applyPlan(target) {
       const next = await replanAfterDisplay(initial, target);
       (journal.planRelations ||= []).push({ phase:'display',fromPlanId:initial.plan.planId,toPlanId:next.plan.planId,beforeSnapshotId:initial.snapshot.snapshotId,afterSnapshotId:next.snapshot.snapshotId });
       enterPhase('layout');
+      if (next.plan.configDigest !== initial.plan.configDigest) {
+        await atomicWrite(journal.effectiveConfigFile, next.runtime);
+        journal.workspaceConfigurations = next.resolution.workspaceConfigurations;
+      }
       initial = next; journal.plan = next.plan; journal.layoutBefore = next.snapshot;
       await writeExecutionEnvelope(journal.envelopeFile, next);
       await atomicWrite(journalFile, journal);
@@ -890,6 +956,15 @@ async function applyPlan(target) {
         recovery = await repairYabai(runId, initial.machine, {
           expectedSnapshot: observed || initial.snapshot,
           shouldRestart: requiredRecovery ? undefined : snapshot => optionalAxRecoveryWindows(preparations, snapshot, { allowSingle }).length > 0,
+          waitForOverviewExit: retryDiscovery && allowReconciliation && initial.snapshot.desktop ? async () => {
+            journal.serviceRecovery.interruption = MISSION_CONTROL_ACTIVE;
+            await atomicWrite(journalFile, journal);
+            process.stderr.write('==> Waiting for Mission Control to close before restoring Space settings\n');
+            await waitForDesktopReady(currentDesktopStatus, {
+              delay: sleep, samples: 20, expectedLayout: initial.snapshot.desktop.displayLayout
+            });
+            await assertSavedConfiguration(initial);
+          } : undefined,
           beforeCommand: async () => {
             await assertSavedConfiguration(initial);
             await assertCurrentDesktop(initial.snapshot);
@@ -959,7 +1034,7 @@ async function applyPlan(target) {
       return verified;
     };
     enterPhase('layout');
-    if (initial.desired.workspaces.some(workspace => workspace.adaptiveLayout)) {
+    if (initial.plan.actions.some(action => action.adaptive || action.observeGridMinimum)) {
       await writeExecutionEnvelope(journal.envelopeFile, initial, allowReconciliation && !automaticReplanUsed);
     }
     journal.exitCode = await runLayout(initial, journal, journalFile, 0, refreshWindows && !automaticReplanUsed, observeLayout);
@@ -1022,8 +1097,8 @@ async function applyPlan(target) {
       await assertSavedConfiguration(initial);
       assertLayoutContext(initial, verification.snapshot, journal.effects);
       if (!adaptiveEvidence.length || adaptiveEvidence.some(observation => {
-        const layout = verification.plan.adaptiveLayouts?.find(item => item.workspaceId === observation.workspaceId);
-        return JSON.stringify(layout?.area) !== JSON.stringify(observation.area);
+        const workspace = verification.plan.workspaces.find(item => item.workspaceId === observation.workspaceId);
+        return !workspace?.targetDisplay || JSON.stringify(adaptiveArea(workspace.targetDisplay)) !== JSON.stringify(observation.area);
       })) throw new Error('usable display area changed while adapting to the observed size');
       for (const observation of adaptiveEvidence) {
         const window = verification.snapshot.windows.find(item => item.id === observation.identity.id);
@@ -1185,7 +1260,22 @@ async function restoreRun(runId) {
       if (!targetSpace) { step.status = 'skipped'; step.reason = 'original Space no longer exists'; result.skipped.push({ windowId: window.id, reason: step.reason }); await atomicWrite(recoveryFile, recoveryJournal); continue; }
       try {
         const restored = await restoreWindow(window, beforeSpace.uuid, { discover, run: recoveryCommand,
-          beforeCommand: async (args) => { step.commands ||= []; step.commands.push({args,status:'attempted_unknown',identity:window,spaceUuid:beforeSpace.uuid}); await atomicWrite(recoveryFile,recoveryJournal); },
+          prepareMove: async (snapshot, space) => {
+            if (!needsSpaceMoveCompatibility || !snapshot.desktop) return null;
+            const desktop = await currentDesktopStatus({ includeSpaces: true });
+            const issue = desktopStateError(desktop, snapshot.desktop.displayLayout);
+            if (issue) throw issue;
+            const targetDisplayUuid = snapshot.displays.find(display => display.index === space.display)?.uuid;
+            return prepareSpaceMove(desktop, { spaceUuid, targetDisplayUuid, windowId: window.id },
+              { deadline: executionDeadline, signal: cancellation.signal });
+          },
+          beforeCommand: async (args, move) => {
+            step.commands ||= [];
+            step.commands.push({ args, status: 'attempted_unknown', identity: window, spaceUuid,
+              ...(move && { backend: move.backend, managedId: move.managedId }) });
+            await atomicWrite(recoveryFile, recoveryJournal);
+            assertNotCancelled();
+          },
           afterCommand:async(args,verified)=>{const command=step.commands.at(-1);command.exitCode=0;command.status=verified?'verified_success':'failed';await atomicWrite(recoveryFile,recoveryJournal);} });
         step.attempted = restored.attempted;
         step.status = 'completed'; result.restored.push(window.id);
@@ -1280,7 +1370,7 @@ async function main() {
       const started = performance.now();
       const result = await livePlan(target);
       const timingsMs = { preflight: Math.round(performance.now() - started) };
-      flags.json ? print({ dryRun: true, mutates: false, timingsMs, snapshot: result.snapshot, desired: result.desired, comparison: result.comparison, plan: result.plan }) : printPlan(result.plan, result.comparison);
+      flags.json ? print({ dryRun: true, mutates: false, timingsMs, snapshot: result.snapshot, desired: result.desired, comparison: result.comparison, layoutIssues: layoutIssues(result.comparison), plan: result.plan }) : printPlan(result.plan, result.comparison);
       if (!result.plan.executable) process.exitCode = 1;
       return;
     }

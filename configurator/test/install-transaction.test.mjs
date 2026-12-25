@@ -83,7 +83,8 @@ test('paired upgrade and rollback verify the target build and recover interrupte
   const displayPath = join(root, 'displays.json');
   const oldSource = `${JSON.stringify(oldConfig, null, 4)}\n`;
   const newSource = JSON.stringify(newConfig);
-  const displays = [{ index: 1, uuid: 'D', frame: { x: 0, y: 0, w: 1920, h: 1080 }, 'is-built-in': false, spaces: [1] }];
+  // yabai may omit is-built-in even though the Auto snapshot supplies false.
+  const displays = [{ index: 1, uuid: 'D', frame: { x: 0, y: 0, w: 1920, h: 1080 }, spaces: [1] }];
   const spaces = [{ index: 1, uuid: 'S', display: 1, label: '', type: 'float', windows: [], 'has-focus': true }];
   const machine = { version: 2, hardwareProfile: 'mac_mini', hardwareProfileConfirmed: true, displayBindings: { wide: 'D' },
     topologySelections: {} };

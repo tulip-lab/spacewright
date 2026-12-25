@@ -105,7 +105,7 @@
             "type": "object",
             "required": ["type"],
             "properties": {
-              "type": { "enum": ["always", "windowPresent"] },
+              "type": { "enum": ["always", "windowPresent", "anyWindowPresent"] },
               "role": { "type": "string", "minLength": 1 }
             },
             "additionalProperties": false

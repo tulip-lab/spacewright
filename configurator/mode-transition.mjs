@@ -340,7 +340,21 @@ export async function runTransition({
       : { code: result?.reason?.code || result?.errorCode || status, message: failure || message, phase: result?.phase };
 
     const finishedAt = new Date().toISOString();
-    await updateState({ status, phase: message, layoutIssues, layoutOutcome: result?.layoutOutcome, progress: result?.progress, execution, reason, finishedAt, durationMs: Math.max(0, new Date(finishedAt).getTime() - now) });
+    const summary = result?.summary;
+    if (!json && summary) {
+      const details = [summary.verified && status === 'completed' ? 'Verified' : status,
+        summary.displays && `${summary.displays} display${summary.displays === 1 ? '' : 's'}`,
+        `${summary.selectedWindows} selected window${summary.selectedWindows === 1 ? '' : 's'}`,
+        summary.recovery && `yabai recovery ${summary.recovery}`,
+        summary.fallbacks && `${summary.fallbacks} fallback region${summary.fallbacks === 1 ? '' : 's'}`,
+        summary.skipped && `${summary.skipped} skipped`,
+        summary.inactive.length && `inactive: ${summary.inactive.join(', ')}`];
+      process.stderr.write(`[INFO] ${details.filter(Boolean).join(' · ')}\n`);
+      for (const item of summary.unavailable) {
+        process.stderr.write(`[WARN] ${item.workspaceId}/${item.role}: ${item.reasons.join(', ')}\n`);
+      }
+    }
+    await updateState({ status, phase: message, summary, layoutIssues, layoutOutcome: result?.layoutOutcome, progress: result?.progress, execution, reason, finishedAt, durationMs: Math.max(0, new Date(finishedAt).getTime() - now) });
     return { status, runId, mode, exitCode: exitCode.code, result, reason };
   } catch (error) {
     rememberDiagnostic(diagnostics.errors, error.message);

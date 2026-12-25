@@ -119,8 +119,14 @@ export function selectorResult(window, desired) {
   // Standard yabai snapshots do not expose a bundle identifier. Treat bundle IDs
   // as a stronger match only when discovery supplied one, while retaining the
   // portable app-name fallback used by the Fish runtime.
-  if (desired.bundleIds?.length && window.bundleId && !desired.bundleIds.includes(window.bundleId)) reasons.push('bundle_id');
+  const bundleId = window.bundleId || window.nativeBundleId;
+  if (desired.requireBundleId && !bundleId) reasons.push('bundle_id_unavailable');
+  if (desired.bundleIds?.length && bundleId && !desired.bundleIds.includes(bundleId)) reasons.push('bundle_id');
+  if (desired.excludedWindowIds?.includes(window.id)) reasons.push('reserved_by_mode');
+  if (window.orderedOut) reasons.push('ordered_out');
   if (window.minimized) reasons.push('minimized');
+  if (window.hidden) reasons.push('hidden');
+  if (window.sticky) reasons.push('sticky');
   if (window.nativeFullscreen && !desired.allowNativeFullscreen) reasons.push('native_fullscreen_requires_adapter');
   if (selector.movable === true && !window.movable) reasons.push('not_movable');
   if (selector.resizable === true && !window.resizable) reasons.push('not_resizable');

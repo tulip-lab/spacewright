@@ -167,7 +167,7 @@ else
 
     for item in $source_items
         if test -e "$source_root/$item"
-            command cp -R "$source_root/$item" "$staging_root/"
+            command cp -Rp "$source_root/$item" "$staging_root/"
             or begin
                 command rm -rf "$staging_root"
                 exit 1
@@ -177,7 +177,7 @@ else
 
     if test -d "$source_root/node_modules/yaml"
         command mkdir -p "$staging_root/node_modules"
-        command cp -R "$source_root/node_modules/yaml" "$staging_root/node_modules/"
+        command cp -Rp "$source_root/node_modules/yaml" "$staging_root/node_modules/"
         or begin
             command rm -rf "$staging_root"
             exit 1
@@ -197,7 +197,7 @@ else
 
     set -l staged_digest (command node "$digest_script" "$staging_root" "$source_root")
     if test "$staged_digest" != "$source_digest"
-        echo 'spacewright install: source changed while copying; retry from a stable source' >&2
+        echo 'spacewright install: staged content or executable permissions differ from source; check copy permissions and source changes' >&2
         command rm -rf "$staging_root"
         exit 1
     end

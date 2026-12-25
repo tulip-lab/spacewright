@@ -16,6 +16,17 @@ variant UUIDs. It rechecks complete discovery, labels, display and occupancy
 before deletion; other workspaces and user Spaces are outside its scope. A global
 post-shortcut cleanup hook is not appended after the verified local plan.
 
+## Resolving the final layout
+
+After a display profile runs, SpaceWright waits for stable geometry and
+resolves the confirmed v3 setup again. It projects the declared
+`workspaceSizeOverrides` for the destination screens and writes that
+runtime into the execution context. The initial preview cannot know the
+future usable area. Only layout changes are permitted during this step.
+Changed role bindings, adapters, selectors, window ownership, Space
+identities or source configuration stop the transition before placement.
+A later Auto run uses the same size selection without applying a profile.
+
 ## Interaction model
 
 - One transition owns the desktop at a time through the shared atomic execution
@@ -125,9 +136,16 @@ windows failing placement still fail the transition.
 After a bounded Space visit fails to restore yabai window references (for
 example after an app update), the declared fallback may restart yabai once,
 restore labels/settings by Space UUID and replan before layout. The progress
-banner shows the recovery phase. Interrupted recovery leaves a durable
-checkpoint with an explicit `spacewright repair-yabai --resume=RUN_ID` command;
-later applies cannot continue while restoration is unfinished. See
+banner shows the recovery phase. If Mission Control interrupts window
+reference recovery after restart intent was saved, unpinned Auto with
+reconciliation enabled waits once for two ready desktop samples. It
+rechecks the configuration and resumes only the current run's metadata
+restoration by UUID, without another restart. An unresolved interruption
+leaves a durable checkpoint with an explicit
+`spacewright repair-yabai --resume=RUN_ID` command. Subsequent
+applies cannot continue while restoration is unfinished. Plan,
+dry-run and Web previews report `unfinished_yabai_recovery` with the
+checkpoint ID and resume command. See
 [State discovery and reconciliation](state-reconciliation.md).
 
 The two known ChatGPT desktop-controller accessory windows, `Computer Use` and
@@ -156,6 +174,11 @@ unknown attempts and verified results, and exclude unoperated selections.
 including Sidecar or wide + tall. It runs aggregate layout and finalization through
 the shared controller without applying a physical display profile. Explicit
 `mode solo/wide/tall` retains the display-changing behavior described above.
+A live Auto run checks the generated runtime against the current source,
+machine and display frames before layout, including runs with no pending
+window changes. It refreshes a stale cache under the configuration write
+guard. A dry run leaves the cache untouched.
+
 Mode-free `spacewright workspace ID` resolves the same setup without saving or
 activating machine state first; its dry run includes the actual target-scoped plan.
 
@@ -167,6 +190,10 @@ and surface the latest attempt in `spacewright mode-status`. Add
 `reason.message` without writing history.
 For a live `mode` or `workspace` run, `--json` returns one result on
 standard output. Warnings and error messages go to standard error.
+The execution summary includes the selected window count, verification
+status, fallback and skip counts, inactive workspaces and rejected optional
+roles with their reasons. A missing optional app with no window is still
+listed in the detailed comparison.
 
 All three CLI entry points accept `--no-reconcile` and preview identifiers
 from `--dry-run --json`. Supply `--expected-plan-id=ID` and

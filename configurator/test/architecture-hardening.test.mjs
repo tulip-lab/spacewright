@@ -114,6 +114,7 @@ if(kind==='window') {
 if(!data.ineffective && data.ineffectiveWindowId!==w.id && (!data.resizeNeedsFocus || command!=='--grid' || data.spaces.some(s=>s.index===w.space && s['has-focus']))) {
  if(command==='--space') {w.space=Number(args[4]);w.display=data.spaces.find(s=>s.index===w.space).display;}
  if(command==='--grid' && data.ineffectiveGridId!==w.id) {const [rows,cols,x,y,width,height]=args[4].split(':').map(Number); const f=data.displays.find(d=>d.index===w.display).frame; w.frame={x:f.x+f.w*x/cols,y:f.y+f.h*y/rows,w:f.w*width/cols,h:f.h*height/rows};}
+ if(command==='--grid' && data.gridMinimumWidths?.[w.id]) w.frame.w=Math.max(w.frame.w,data.gridMinimumWidths[w.id]);
  if(command==='--grid' && data.lateWindows) {data.windows.push(...data.lateWindows);delete data.lateWindows;}
  if(command==='--move') {const p=args[4].split(':').slice(1).map(Number);w.frame.x=p[0];w.frame.y=p[1];}
  if(command==='--resize') {const p=args[4].split(':').slice(1).map(Number);w.frame.w=Math.max(p[0],data.minimumWidths?.[w.id]||0);w.frame.h=p[1];}
@@ -188,6 +189,9 @@ test('auto mode retains its one replan after a transient preflight window disapp
     const output = await f.cli(['mode', 'auto']);
     const result = JSON.parse(output.stdout.replace(/\nSPACEWRIGHT_VERIFIED\n$/, ''));
     assert.equal(result.status, 'completed');
+    assert.equal(result.summary.verified, true);
+    assert.equal(result.summary.selectedWindows, 2);
+    assert.match(output.stderr, /Verified · 1 display · 2 selected windows/);
     assert.equal(result.verification.converged, true);
     assert.deepEqual(result.plan.selectedWindows.map(window => window.id), [10, 21]);
     const journal = JSON.parse(await readFile(result.journal, 'utf8'));
@@ -661,6 +665,18 @@ test('unfinished service restoration blocks apply and a fresh repair before any 
   try {
     await mkdir(join(f.stateRoot,'service-recovery'));
     await writeFile(join(f.stateRoot,'service-recovery','123456-1234abcd.json'),JSON.stringify({status:'restoring'}));
+    for (const args of [['plan','coding','solo'],['apply','coding','solo','--dry-run']]) {
+      await assert.rejects(f.cli([...args, '--json']), error => {
+        const { plan, comparison } = JSON.parse(error.stdout);
+        assert.equal(plan.executable, false);
+        assert.equal(comparison.converged, false);
+        const blocker = plan.blockers.find(item => item.code === 'unfinished_yabai_recovery');
+        assert.equal(blocker.checkpointId, '123456-1234abcd');
+        assert.match(blocker.message, /repair-yabai --resume=123456-1234abcd/);
+        return true;
+      });
+    }
+    assert.deepEqual((await readdir(f.stateRoot)).sort(), ['machine.json', 'service-recovery']);
     for(const args of [['apply','coding','solo','--json'],['repair-yabai']]) {
       await assert.rejects(f.cli(args),error=>{
         assert.match(error.stderr,/repair-yabai --resume=123456-1234abcd/);return true;
@@ -1197,6 +1213,44 @@ test('reconciliation validates late empty-Space cleanup against its own plan',as
     assert.ok(journal.effects.some(effect=>effect.type==='remove_empty_space' && effect.spaceUuid==='S' && effect.status==='verified_success'));
     assert.equal(journal.verification.converged,true);
   } finally {await f.close();}
+});
+
+test('a clamped canvas grid uses one replan and remembers a fallback only on the same usable display', async t => {
+  const config = starterConfig();
+  config.workspaces.coding.variants.solo.layout = { type: 'canvas', regions: [
+    { role: 'editor', grid: '1:2:0:0:1:1', fit: { minWidth: 500, fallbackGrid: '1:1:0:0:1:1' } }
+  ] };
+  const f = await fixture(config);
+  t.after(f.close);
+  await f.setData(data => {
+    Object.assign(data.spaces[0], { 'has-focus': true, 'is-visible': true });
+    Object.assign(data.windows[0], { pid: process.pid, frame: { x: 0, y: 0, w: 1000, h: 450 } });
+    data.gridMinimumWidths = { 10: 680 };
+  });
+  const apply = async (...args) => JSON.parse((await f.cli(['apply', 'coding', 'solo', '--json', ...args])).stdout);
+  const preview = await apply('--dry-run');
+  assert.equal(preview.plan.actions.find(action => action.type === 'resize_window').grid, '1:2:0:0:1:1');
+  const result = await apply();
+  const journal = JSON.parse(await readFile(result.journal, 'utf8'));
+  assert.equal(journal.verification.converged, true);
+  assert.equal(result.summary.fallbacks, 1);
+  assert.deepEqual(journal.steps.filter(step => step.reason === 'observed_window_minimum').map(step => step.status), ['completed']);
+  assert.equal(journal.operations.find(item => item.type === 'adaptive_minimum').evidence.minWidth.operation, 'grid');
+  assert.equal((await apply()).noop, true);
+  assert.deepEqual((await f.commands()).filter(args => args[3] === '--grid').map(args => args[4]), ['1:2:0:0:1:1', '1:1:0:0:1:1']);
+  await f.setData(data => { data.displays[0].frame.w = 1600; });
+  assert.equal((await apply('--dry-run')).plan.actions.find(action => action.type === 'resize_window').grid, '1:2:0:0:1:1');
+  await f.setData(data => {
+    data.windows[0].frame.h = 450;
+    data.gridMinimumWidths[10] = 900;
+  });
+  const pinned = await apply('--dry-run');
+  await assert.rejects(apply(`--expected-plan-id=${pinned.plan.planId}`), error => {
+    assert.match(JSON.parse(error.stdout).error, /preview or run the layout again/);
+    return true;
+  });
+  assert.equal((await f.commands()).filter(args => args[3] === '--grid').length, 3);
+  assert.equal((await apply('--dry-run')).plan.actions.find(action => action.type === 'resize_window').grid, '1:1:0:0:1:1');
 });
 
 test('adaptive apply observes a partial resize, replans once, and reuses the verified minimum', async t => {

@@ -102,6 +102,21 @@ func menuBarInsets() -> ((UInt32, CFUUID) -> CGFloat)? {
     #endif
 }
 
+// A window on an inactive Space can still be ordered in. Only a successful
+// native query can distinguish an ordered-out surface from such a window.
+func windowOrderQuery() -> ((UInt32) -> Bool?)? {
+    guard let skylight = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY),
+          let connectionSymbol = dlsym(skylight, "SLSMainConnectionID"),
+          let orderSymbol = dlsym(skylight, "SLSWindowIsOrderedIn") else { return nil }
+    let connection = unsafeBitCast(connectionSymbol, to: (@convention(c) () -> Int32).self)()
+    let query = unsafeBitCast(orderSymbol, to: (@convention(c) (Int32, UInt32, UnsafeMutablePointer<UInt8>) -> Int32).self)
+    return { id in
+        var ordered: UInt8 = 255
+        guard query(connection, id, &ordered) == 0, ordered <= 1 else { return nil }
+        return ordered == 1
+    }
+}
+
 // Read the WindowServer roster independently of the yabai daemon.
 func nativeSpaces(displayUUIDs: [String], mainUUID: String) -> [[String: Any]]? {
     guard let skylight = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY),
@@ -174,6 +189,9 @@ func desktopStatus(includeSpaces: Bool = false) -> [String: Any] {
         return "\(uuid):\(frame.origin.x):\(frame.origin.y):\(frame.width):\(frame.height):\(CGDisplayRotation(id))"
     }
     var ready = result("ready", uuids, layout)
+    ready["builtInUuids"] = zip(ids, uuids).compactMap { id, uuid in
+        CGDisplayIsBuiltin(id) != 0 ? uuid : nil
+    }
     if includeSpaces, let main = ids.firstIndex(of: CGMainDisplayID()), let spaces = nativeSpaces(displayUUIDs: uuids, mainUUID: uuids[main]) {
         ready["spaces"] = spaces
     }
@@ -203,14 +221,24 @@ let screens: [[String: Any]] = NSScreen.screens.compactMap { screen -> [String: 
 do {
     // WindowServer bounds are authoritative even when yabai's AX event cache
     // has not caught up with a display rotation or a background window change.
-    // Export IDs/PIDs only; never window titles or content.
+    // Resolve bundle metadata once per running application, without reading titles.
+    var bundles: [pid_t: String] = [:]
+    for app in NSWorkspace.shared.runningApplications {
+        if let bundle = app.bundleIdentifier { bundles[app.processIdentifier] = bundle }
+    }
     let rows = CGWindowListCopyWindowInfo(.optionAll, kCGNullWindowID) as? [[String: Any]] ?? []
+    let orderedIn = windowOrderQuery()
     let windows: [[String: Any]] = rows.compactMap { row -> [String: Any]? in
         guard let id = row[kCGWindowNumber as String] as? NSNumber,
               let pid = row[kCGWindowOwnerPID as String] as? NSNumber,
               let bounds = row[kCGWindowBounds as String] as? [String: Any],
               let frame = finiteWindowFrame(bounds) else { return nil }
-        return ["id": id, "pid": pid, "frame": frame]
+        var entry: [String: Any] = ["id": id, "pid": pid, "frame": frame]
+        if let bundle = bundles[pid.int32Value] { entry["nativeBundleId"] = bundle }
+        if (row[kCGWindowIsOnscreen as String] as? Bool) == true,
+           (row[kCGWindowLayer as String] as? Int) == 0 { entry["onScreen"] = true }
+        if orderedIn?(id.uint32Value) == false { entry["orderedOut"] = true }
+        return entry
     }
     FileHandle.standardOutput.write(try JSONSerialization.data(withJSONObject: ["displays": screens, "windows": windows, "desktop": desktopStatus()]))
 } catch {
