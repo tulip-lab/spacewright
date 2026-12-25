@@ -19,7 +19,7 @@ export function generationDocument(config, resolution, source = `${JSON.stringif
     machine: resolution.machine,
     hardware: {modelIdentifier:resolution.hardware?.modelIdentifier || '',family:resolution.hardware?.family || '',productName:resolution.hardware?.productName || ''},
     // Exclude focus and window/Space state; include display geometry and physical identity.
-    displays: resolution.snapshot.displays.map((d) => ({ uuid: d.uuid, index: d.index, frame: d.frame, builtIn: d.builtIn ?? d['is-built-in'] })).sort((a, b) => a.uuid.localeCompare(b.uuid))
+    displays: resolution.snapshot.displays.map((d) => ({ uuid: d.uuid, index: d.index, frame: d.frame, builtIn: d.builtIn ?? d['is-built-in'] ?? false })).sort((a, b) => a.uuid.localeCompare(b.uuid))
   } : null;
   const generated = { format_version: 2, compiler_version: CONFIG_COMPILER_VERSION, source_version: config.version,
     source_sha256: hash(source), context_sha256: hash(context), runtime_sha256: hash(runtime) };

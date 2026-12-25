@@ -28,18 +28,21 @@ export function recoveryTarget(window, spaceUuid, snapshot) {
   if (!space) throw Object.assign(new Error('original Space no longer exists'), {code:'SPACEWRIGHT_RECOVERY_SKIP'});
   return {current,space};
 }
-export async function restoreWindow(window, spaceUuid, {discover, run, beforeCommand = async () => {},afterCommand=async()=>{}}) {
+export async function restoreWindow(window, spaceUuid, {discover, run, prepareMove, beforeCommand = async () => {},afterCommand=async()=>{}}) {
   const commands = [['--space', null]];
   if (window.movable) commands.push(['--move', `abs:${Math.round(window.frame.x)}:${Math.round(window.frame.y)}`]);
   if (window.resizable) commands.push(['--resize', `abs:${Math.round(window.frame.w)}:${Math.round(window.frame.h)}`]);
   const attempted = [];
   try {
     for (const [operation, value] of commands) {
-      const {space} = recoveryTarget(window, spaceUuid, await discover());
+      const snapshot = await discover();
+      const {space} = recoveryTarget(window, spaceUuid, snapshot);
+      const move = operation === '--space' && prepareMove ? await prepareMove(snapshot, space) : null;
       const args = ['-m','window',String(window.id),operation,value ?? String(space.index)];
-      await beforeCommand(args);
+      await beforeCommand(args, move);
       attempted.push(args);
-      await run('yabai',args);
+      if (move) await move.run();
+      else await run('yabai',args);
       const {current,space:resolved}=recoveryTarget(window,spaceUuid,await discover());
       const expected=operation==='--space'?{space:resolved.index}:operation==='--move'?{x:Math.round(window.frame.x),y:Math.round(window.frame.y)}:{w:Math.round(window.frame.w),h:Math.round(window.frame.h)};
       const matches=Object.entries(expected).every(([k,v])=>k==='space'?current.space===v:Math.abs(current.frame[k]-v)<=2);

@@ -188,7 +188,7 @@ function workspace_config_check --description "Validate the effective SpaceWrigh
             and (.runner | IN("primary_helper", "office_document", "gtd_support", "gtd_review", "gtd_meeting", "gtd_ai", "fixed_adapter", "generic_layout"))
             and (.display_role | type == "string" and length > 0)
             and (.space_layout | IN("float", "bsp", "stack"))
-            and ((.activation // {type:"always"}) as $activation | ($activation.type == "always") or ($activation.type == "windowPresent" and ($activation.role | type == "string" and length > 0)))
+            and ((.activation // {type:"always"}) as $activation | ($activation.type | IN("always", "anyWindowPresent")) or ($activation.type == "windowPresent" and ($activation.role | type == "string" and length > 0)))
             and (.windows | type == "array" and length > 0 and all(.[]; valid_window($root.apps)))
             and (.layout_ref | type == "string" and $root.layouts[.] != null)
             and ((.adaptive_layout // false) | type == "boolean")

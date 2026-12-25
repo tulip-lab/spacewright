@@ -48,9 +48,11 @@ export function validatePlanObjects(plan,snapshot,workspaceId) {
     const matches = snapshot.windows.filter(w => w.id === expected.id);
     if (matches.length !== 1) throw Object.assign(new Error(`fixed object precondition changed: ${expected.app} window ${expected.id} is missing or duplicated; replan required`), { code: matches.length ? undefined : WINDOWS_CHANGED });
     const [current] = matches;
+    if (current.sticky) throw new Error(`fixed object precondition changed: ${current.app} (${current.id}, became sticky)`);
     const controlsUnavailable = current.hasAxReference === false && expected.workspaceId !== '__sandbox';
     if (!sameWindowIdentity(expected, current) || controlsUnavailable || !selectorResult(current, {
-      windowId: expected.id, appNames: [expected.app], selector: expected.selector
+      windowId: expected.id, appNames: [expected.app], selector: expected.selector,
+      requireBundleId: expected.requireBundleId, bundleIds: expected.bundleIds
     }).matches) {
       const code = !current || sameWindowIdentity(expected, current) ? WINDOWS_CHANGED : undefined;
       throw Object.assign(new Error(`fixed object precondition changed: ${expected.app} window ${expected.id}: ${controlsUnavailable ? 'Accessibility reference became unavailable' : 'identity or window controls changed'}; replan required`), { code });
@@ -443,9 +445,12 @@ export async function executePinnedWorkspace(plan,workspaceId,{discover: discove
               lastFailure = null;
               try { await issueGeometry(op,value,window); }
               catch (error) {
-                if (action.adaptive && op === '--resize' && error.code === 'SPACEWRIGHT_GEOMETRY_PENDING') {
+                const observeGrid = action.observeGridMinimum && op === '--grid' && space.visible && !error.positionOnly;
+                if ((action.adaptive && op === '--resize' || observeGrid) && error.code === 'SPACEWRIGHT_GEOMETRY_PENDING') {
                   const current = await corroborateResizeEvidence(before, lastFailure, async () => resolve(await discover()), error);
                   const result = geometryMatches(current.window, current.display, layout);
+                  if (result.matches) return;
+                  if (observeGrid && (result.delta.x > 2 || result.delta.y > 2)) throw error;
                   const edge = clippedResizeAxes(result.actual, result.expected, display.frame);
                   if (edge.length) {
                     error.message = `display edge clipped ${edge.join(' and ')} for ${expected.app} (${expected.id}): expected ${JSON.stringify(result.expected)}, actual ${JSON.stringify(result.actual)}`;
@@ -463,7 +468,7 @@ export async function executePinnedWorkspace(plan,workspaceId,{discover: discove
                     }
                     const evidence = Object.fromEntries([['minWidth','w'], ['minHeight','h']]
                       .filter(([key]) => Object.hasOwn(minimum, key)).map(([key, axis]) => [key, {
-                        operation: 'resize_abs', exitCode: 0, before: window.frame[axis],
+                        operation: observeGrid ? 'grid' : 'resize_abs', exitCode: 0, before: window.frame[axis],
                         requested: result.expected[axis], observed: result.actual[axis], observedAt: new Date().toISOString()
                       }]));
                     const replan = await recordAdaptiveMinimum({ ...context, minimum, evidence }, result.actual);
@@ -473,6 +478,7 @@ export async function executePinnedWorkspace(plan,workspaceId,{discover: discove
                     else error.message += '; preview or run the layout again';
                     throw error;
                   }
+                  if (observeGrid) throw error;
                   if (framesAgree(window.frame, result.actual)) {
                     error.message = `resize acknowledged but the window remained unchanged for ${app} (${id}); size refusal unconfirmed`;
                     const role = workspace.windows?.find(item => item.role === action.role);

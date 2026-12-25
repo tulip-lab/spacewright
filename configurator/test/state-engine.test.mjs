@@ -3,7 +3,8 @@ import { assertReplanSelections, selectRole } from '../lib/window-policy.mjs';
 import assert from 'node:assert/strict';
 import { buildDesiredState, buildExecutionPlan, captureWorkspace, compareState, layoutIssues, normalizeSnapshot } from '../lib/state-engine.mjs';
 import { compileV2, starterConfig, validateV2 } from '../lib/config-v2.mjs';
-import { sandboxWorkspace } from '../lib/finalization-policy.mjs';
+import { applyNativeWindowFrames } from '../lib/discovery.mjs';
+import { sandboxWorkspace, windowOccupiesSpace } from '../lib/finalization-policy.mjs';
 
 function fixture({ helperSpace = 1, helperX = 600 } = {}) {
   return normalizeSnapshot({
@@ -347,6 +348,9 @@ test('multi-window roles verify every object using the adapter geometry', () => 
   single.windows = [single.windows[0]];
   const singleComparison = compareState(single, desiredState, { displayBindings: { primary: 'DISPLAY-PRIMARY' } });
   assert.ok(singleComparison.drifts.some((item) => item.code === 'window_geometry_mismatch'));
+  desiredState.workspaces[0].layout[0].grid = '1:1:0:0:1:1';
+  single.windows[0].frame = { x: 0, y: 0, w: 1200, h: 900 };
+  assert.equal(compareState(single, desiredState, { displayBindings: { primary: 'DISPLAY-PRIMARY' } }).converged, true);
 });
 
 test('independent ownership lets distinct selectors assign one app to different workspaces', () => {
@@ -699,4 +703,220 @@ test('an expansion uses the larger grid only when the extra region is free', () 
   assert.equal(layoutGrid(snapshot), '2:1:0:1:1:1');
   snapshot.windows.push({ ...initial.windows[1], app: 'Unmanaged', frame: { x:650, y:500, w:400, h:300 } });
   assert.equal(layoutGrid(snapshot), '2:2:0:1:1:1');
+});
+
+test('an ordered-out optional window stays in occupancy, outside layout and Sandbox', () => {
+  const snapshot = fixture();
+  const { desired: state } = desired();
+  const machine = { displayBindings: { primary: 'DISPLAY-PRIMARY' } };
+  const raw = { ...snapshot.windows[1], 'is-visible': false, 'can-move': true, 'can-resize': true };
+  const observe = native => normalizeSnapshot({ windows: applyNativeWindowFrames([raw], [native]).windows }).windows[0];
+  snapshot.windows[1] = observe(raw);
+  assert.equal(compareState(snapshot, state, machine).matches.find(m => m.role === 'assistant').selectedWindowId, 11);
+  assert.equal(observe({ ...raw, orderedOut: true, pid: 42 }).orderedOut, undefined);
+  snapshot.windows[1] = observe({ ...raw, orderedOut: true });
+  const comparison = compareState(snapshot, state, machine);
+  assert.equal(comparison.counts.blocker, 0);
+  assert.equal(comparison.matches.find(m => m.role === 'assistant').selectedWindowId, null);
+  assert.match(layoutIssues(comparison).find(issue => issue.role === 'assistant').message, /ordered out/);
+  assert.equal(windowOccupiesSpace(snapshot.windows[1]), true);
+  assert.equal(sandboxWorkspace(snapshot, state, {}, new Set([10])), null);
+  state.workspaces[0].windows[1].required = true;
+  assert.ok(compareState(snapshot, state, machine).drifts.some(d => d.code === 'required_window_missing' && d.severity === 'blocker'));
+});
+
+test('workspace shortcuts protect shared and aliased windows owned by an active mode peer', () => {
+  const config = starterConfig(), snapshot = fixture();
+  config.settings = { respectModeOwnership: true };
+  config.apps.companion = structuredClone(config.apps.chatgpt);
+  config.workspaces.coding.windows.assistant.app = 'companion';
+  config.workspaces.coding.variants.solo = {
+    activation: { type: 'windowPresent', role: 'editor' },
+    layout: config.workspaces.coding.variants.wide.layout
+  };
+  config.workspaces.other = { name: 'Other', spaceLabel: 'other',
+    windows: { chat: {app:'chatgpt',required:false} },
+    variants: {solo:{layout:{type:'window',role:'chat'}}} };
+  config.modes.solo.displays[0].workspaceOrder.push('other');
+  const options = { displayBindings: { primary: 'DISPLAY-PRIMARY' } };
+  const plan = id => {
+    const state = buildDesiredState(config, compileV2(config), { kind:'workspace', id, mode:'solo' }, snapshot, options);
+    return buildExecutionPlan(snapshot, state, compareState(snapshot, state, {}, options));
+  };
+  assert.equal(plan('other').selectedWindows.length, 0);
+  assert.ok(plan('other').warnings.some(w => w.code === 'window_reserved_by_mode'));
+  config.workspaces.coding.windows.assistant.app = 'chatgpt';
+  assert.deepEqual(plan('coding').selectedWindows.map(w => w.id), [10]);
+  config.workspaces.coding.windows.assistant.app = 'companion';
+  snapshot.windows = snapshot.windows.filter(w => w.id !== 10);
+  assert.deepEqual(plan('other').selectedWindows.map(w => w.id), [11]);
+});
+
+test('coverage warning includes allowed overlap when the union can hide an entire window', () => {
+  const snapshot = fixture();
+  const { desired: state } = desired();
+  const ws = state.workspaces[0];
+  ws.layout = [{role:'editor',grid:'1:1:0:0:1:1',overlapWith:['assistant']},
+    {role:'assistant',grid:'1:2:1:0:1:1'}];
+  const result = compareState(snapshot, state, { displayBindings: {primary:'DISPLAY-PRIMARY'} });
+  assert.ok(layoutIssues(result).some(issue => issue.kind === 'coverage' && issue.role === 'assistant'));
+  assert.ok(!result.drifts.some(d => d.code === 'window_layout_overlap'));
+});
+
+test('tileMany splits along a fitting axis, then staggers without violating minima', async () => {
+  const { tileGrid, uncoveredArea } = await import('../lib/layout-policy.mjs');
+  const { gridFrame } = await import('../lib/grid-geometry.mjs');
+  const display = {frame:{x:-1800,y:0,w:1800,h:1280}};
+  const make = count => Array.from({length:count}, (_,i) =>
+    gridFrame(display, tileGrid(display, '1:2:0:0:1:1',{minWidth:500,minHeight:600},count,i)));
+  const [a,b] = make(2);
+  assert.equal(a.y+a.h, b.y);
+  const three = make(3);
+  assert.equal(new Set(three.map(r=>r.y)).size,3);
+  assert.ok(three.every(r=>r.x>=-1800 && r.x+r.w<=-900 && r.w>=500 && r.h>=600 && r.y+r.h<=1280));
+  assert.ok(three.every(r=>uncoveredArea(r,three.filter(other=>other!==r))>0));
+  assert.equal(uncoveredArea({x:-1800,y:0,w:900,h:1280},[a,b]),0);
+  assert.equal(uncoveredArea(a,[b]),a.w*a.h);
+});
+
+test('expansion can ignore a noninteractive shell only on a visible Space, never for cleanup', () => {
+  const snapshot = fixture();
+  const { desired: state } = desired();
+  state.workspaces[0].layout = [{role:'editor',grid:'1:2:0:0:1:1',expandWhenAbsent:{roles:['assistant'],grid:'1:1:0:0:1:1'}}];
+  const ghost = {id:22,app:'Sync',space:1,frameVerified:true,frame:{x:800,y:10,w:300,h:400},
+    role:'',title:'',subrole:'',movable:false,resizable:false,visible:false,hasAxReference:false};
+  snapshot.windows[1] = ghost;
+  const blocked = () => compareState(snapshot,state,{displayBindings:{primary:'DISPLAY-PRIMARY'}})
+    .drifts.some(d=>d.code==='window_expansion_occupied');
+  assert.equal(blocked(),false);
+  assert.equal(windowOccupiesSpace(ghost),true);
+  snapshot.spaces[0].visible=false;
+  assert.equal(blocked(),true);
+  snapshot.spaces[0].visible=true;
+  ghost.hasAxReference=true;
+  assert.equal(blocked(),true);
+});
+
+test('native order measures current visibility without changing the reviewed layout', () => {
+  const snapshot = fixture();
+  const { desired: state } = desired();
+  const machine = {displayBindings:{primary:'DISPLAY-PRIMARY'}};
+  const inspect = () => {
+    const result = compareState(snapshot,state,machine);
+    return {result, plan:buildExecutionPlan(snapshot,state,result)};
+  };
+  const [a,b] = snapshot.windows;
+  a.frontRank=1;
+  b.frontRank=0;
+  b.frame={...a.frame};
+  const covered=inspect();
+  assert.equal(covered.result.visibility.find(item=>item.windowId===10).visiblePercent,0);
+  assert.ok(layoutIssues(covered.result).some(issue=>issue.kind==='occluded'));
+  a.frontRank=0;
+  b.frontRank=1;
+  const raised=inspect();
+  assert.equal(raised.result.visibility.find(item=>item.windowId===10).visiblePercent,100);
+  assert.equal(raised.plan.planId,covered.plan.planId);
+});
+
+test('native bundle fallback disambiguates aliases only after matching the PID', () => {
+  const win = {id:17,pid:23,app:'Shared',role:'AXWindow'};
+  const native = {id:17,pid:23,frame:{x:2,y:3,w:510,h:720},nativeBundleId:'org.test.other',onScreen:true};
+  const role = {appNames:['Shared'],bundleIds:['org.test.wanted']};
+  const rows = applyNativeWindowFrames([win],[native]).windows;
+  assert.equal(selectRole(rows,role).selected.length,0);
+  assert.equal(rows[0].frontRank,0);
+  const unmatched = applyNativeWindowFrames([win],[{...native,pid:42}]).windows[0];
+  assert.equal(unmatched.nativeBundleId,undefined);
+  assert.equal(unmatched.frontRank,undefined);
+});
+
+test('many windows expand together and converge after rounding without blocking their siblings', () => {
+  const snapshot = fixture(), { desired: state } = desired();
+  const workspace = state.workspaces[0];
+  workspace.windows.find(w => w.role === 'editor').cardinality = 'many';
+  workspace.layout = [{ role: 'editor', grid: '1:5:2:0:3:1', tileMany: true,
+    fit: { minWidth: 500, minHeight: 500 }, expandWhenAbsent: { roles: ['assistant'], grid: '1:1:0:0:1:1' } }];
+  snapshot.windows[1] = { ...snapshot.windows[0], id: 12 };
+  const inspect = () => compareState(snapshot, state, { displayBindings: { primary: 'DISPLAY-PRIMARY' } });
+  const first = inspect();
+  const changes = first.drifts.filter(d => d.code === 'window_geometry_mismatch');
+  assert.deepEqual(changes.map(d => d.grid), ['1:2:0:0:1:1', '1:2:1:0:1:1']);
+  for (const d of changes) snapshot.windows.find(w => w.id === d.windowId).frame = d.geometry.expected;
+  assert.ok(!inspect().drifts.some(d => ['window_geometry_mismatch','window_expansion_occupied'].includes(d.code)));
+  const shell = { ...snapshot.windows[0], id: 99, app: 'Sync', role: '', subrole: '', title: '',
+    visible: false, movable: false, resizable: false, hasAxReference: false, nativeBundleId: 'org.example.sync' };
+  snapshot.windows.push(shell);
+  snapshot.spaces[0].visible = false;
+  assert.ok(layoutIssues(inspect()).some(i => i.kind === 'constrained'));
+  state.expansionShellBundleIds = ['org.example.sync'];
+  assert.ok(!inspect().drifts.some(d => d.code === 'window_expansion_occupied'));
+  shell.movable = true;
+  assert.ok(inspect().drifts.some(d => d.code === 'window_expansion_occupied'));
+});
+
+test('usable geometry can rebalance a column pair or grow a window inside its assigned band', async () => {
+  const { balanceColumns, growGrid } = await import('../lib/layout-policy.mjs');
+  const { gridFrame } = await import('../lib/grid-geometry.mjs');
+  const display = { gridGeometry: { frame: { x: -1278, y: 31, w: 1278, h: 1603 },
+    padding: { top: 8, right: 8, bottom: 8, left: 8 }, gap: 4 } };
+  const layout = [
+    { role: 'left', grid: '2:100:0:0:54:1', fit: { group: 'top', minWidth: 680 } },
+    { role: 'right', grid: '2:100:54:0:46:1', fit: { group: 'top', minWidth: 570 } }
+  ];
+  const balanced = balanceColumns(layout, { left: [1], right: [2] }, display);
+  const [left, right] = balanced.map(region => gridFrame(display, region.grid));
+  assert.ok(left.w >= 680 && right.w >= 570 && left.x + left.w <= right.x);
+  const grid = '100:100:40:64:60:36';
+  const fit = { minWidth: 740, minHeight: 600, growWithin: '2:1:0:1:1:1' };
+  const actual = gridFrame(display, growGrid(display, grid, fit));
+  assert.ok(actual.w >= 740 && actual.h >= 600);
+  assert.ok(actual.y >= gridFrame(display, fit.growWithin).y && actual.y + actual.h <= 1626);
+  assert.equal(growGrid(display, grid, { ...fit, minHeight: 1000 }), grid);
+});
+
+test('mandatory bundle identity fails closed and hidden and sticky windows are not selected', () => {
+  const snapshot = fixture();
+  const role = { appNames: ['Code'], bundleIds: ['example.code'], requireBundleId: true };
+  const editor = snapshot.windows[0];
+  const picks = () => selectRole(snapshot.windows, role).selected.map(w => w.id);
+  assert.deepEqual(picks(), []);
+  editor.nativeBundleId = 'example.code';
+  assert.deepEqual(picks(), [10]);
+  for (const flag of ['hidden', 'sticky']) {
+    editor[flag] = true;
+    assert.deepEqual(picks(), []);
+    editor[flag] = false;
+  }
+  editor.nativeBundleId = 'example.other';
+  assert.deepEqual(picks(), []);
+});
+
+test('visibility clips off-screen content and distinguishes rounded percentages from complete occlusion', () => {
+  const snapshot = fixture(), { desired: state } = desired();
+  const [editor, other] = snapshot.windows;
+  const check = () => compareState(snapshot, state, { displayBindings: { primary: 'DISPLAY-PRIMARY' } });
+  editor.frontRank = 1;
+  editor.frame.x = 1080;
+  const visible = () => check().visibility.find(w => w.windowId === editor.id);
+  assert.equal(visible().visiblePercent, 10);
+  assert.equal(visible().exposedTitleArea, 120 * 28);
+  other.frontRank = 0;
+  other.frame = { ...editor.frame, w: 119.75 };
+  assert.equal(visible().visiblePercent, 0);
+  assert.ok(visible().exposedArea > 0);
+  assert.ok(!layoutIssues(check()).some(i => i.kind === 'occluded'));
+});
+
+test('shared names still warn unless both applications require disjoint bundle identities', () => {
+  const config = starterConfig();
+  const names = bundle => ({ appNames: ['Same'], bundleIds: [bundle], requireBundleId: true });
+  config.apps.code.match = names('org.example.one');
+  config.apps.chatgpt.match = names('org.example.two');
+  const aliases = () => validateV2(config).warnings.filter(w => w.includes('shares'));
+  assert.deepEqual(aliases(), []);
+  config.apps.chatgpt.match.requireBundleId = false;
+  assert.equal(aliases().length, 1);
+  config.apps.chatgpt.match = names('org.example.one');
+  assert.equal(aliases().length, 1);
 });

@@ -50,7 +50,7 @@ function spaceObservations(snapshot, desired, owners, { attemptedOptionalWindows
   const spaces=new Map();
   const titleObservations = [];
   for(const workspace of desired.workspaces)for(const role of workspace.windows) {
-    if(role.ownership!=='independent' && owners.get(role.appKey)!==workspace.workspaceId)continue;
+    if (role.modeOwner || (role.ownership !== 'independent' && owners.get(role.appKey) !== workspace.workspaceId)) continue;
     // An inaccessible optional window must not block all other roles or
     // trigger a service restart. Keep it in the occupancy census and report
     // it as unavailable; a later run can select it once AX access returns.
@@ -199,6 +199,29 @@ export function optionalAxRecoveryWindows(preparations, snapshot, { allowSingle 
   return [...diaWindows.values(), ...otherApps];
 }
 
+// After a topology change macOS can leave the scheduling windows together
+// on an unlabeled desktop. Observe only an isolated, unambiguous source.
+// The ordinary observation path still pins identities and restores focus.
+function isolatedScheduleSource(snapshot, workspace, role, window, targetUuid) {
+  if (snapshot.completeness !== 'complete' || workspace.mode !== 'wide'
+    || !['calendar', 'reminders'].includes(role.appKey) || window.ignoredDisplay
+    || !window.processFingerprint || !(window.pid > 0) || !targetUuid) return false;
+  const target = snapshot.displays.find(display => display.uuid === targetUuid && !display.ignored);
+  const source = snapshot.spaces.find(space => space.index === window.space);
+  if (!target || !(target.frame.h > target.frame.w) || !source || source.display === target.index
+    || source.ignoredDisplay || source.nativeFullscreen || source.occupancyUnknown || source.label
+    || source.layout !== 'float' || !source.windows.length) return false;
+  const allowed = new Set();
+  for (const key of ['calendar', 'reminders']) {
+    const member = workspace.windows.find(item => item.appKey === key && !item.required);
+    if (!member) return false;
+    const matches = snapshot.windows.filter(item => member.appNames.includes(item.app));
+    if (matches.length > 1) return false;
+    if (matches.length) allowed.add(matches[0].id);
+  }
+  return allowed.has(window.id) && source.windows.every(id => allowed.has(id));
+}
+
 export function preparationsFor(snapshot,desired,{attemptedOptionalWindows=new Set(),runningApps=new Set(),displayBindings={},displayWillChange=false}={}) {
   // Active workspaces decide ownership exactly as layout selection does. An
   // inactive primary can still need observation before it becomes selectable;
@@ -213,7 +236,7 @@ export function preparationsFor(snapshot,desired,{attemptedOptionalWindows=new S
   const observations=spaceObservations(snapshot,desired,owners,{ attemptedOptionalWindows, displayBindings });
   const preparations=[...observations],seen=new Set();
   for(const workspace of desired.workspaces)for(const role of workspace.windows) {
-    if(role.ownership!=='independent' && owners.get(role.appKey)!==workspace.workspaceId)continue;
+    if (role.modeOwner || (role.ownership !== 'independent' && owners.get(role.appKey) !== workspace.workspaceId)) continue;
     if (!attemptedOptionalWindows.has(`${workspace.workspaceId}:${role.role}:observe_space`)) {
       preparations.push(...diaSpaceObservations(snapshot, workspace, role, displayBindings[workspace.displayRole]));
     }
@@ -260,16 +283,18 @@ export function preparationsFor(snapshot,desired,{attemptedOptionalWindows=new S
       && !attemptedOptionalWindows.has(`${workspace.workspaceId}:${role.role}:observe_space`)
       && !selectRole(snapshot.windows, role).eligible.length) {
       const spaces = snapshot.spaces.filter(s => s.label === workspace.label && !s.ignoredDisplay);
-      if (spaces.length === 1) {
+      if (spaces.length <= 1) {
         const candidates = snapshot.windows.filter(w => role.appNames.includes(w.app)
           && (role.windowId == null || role.windowId === w.id) && isUnavailableOptionalWindow(w));
-        const inTarget = candidates.filter(w => w.space === spaces[0].index);
+        const inTarget = candidates.filter(w => w.space === spaces[0]?.index);
         // Observe a unique window in a managed Space. Keep recovery on the
         // same display except for the existing Sidecar Cyberduck policy.
-        const origin = candidates.length === 1
+        const origin = spaces.length === 1 && candidates.length === 1
           && snapshot.spaces.find(s => s.index === candidates[0].space && (cyberduckOnSidecar || s.display === spaces[0].display)
             && !s.ignoredDisplay && uniquelyManagedLabel(s.label));
-        const observed = inTarget.length ? inTarget : origin ? candidates : [];
+        const isolated = !displayWillChange && candidates.length === 1
+          && isolatedScheduleSource(snapshot, workspace, role, candidates[0], displayBindings[workspace.displayRole]);
+        const observed = inTarget.length ? inTarget : (origin || isolated) ? candidates : [];
         if (observed.length === 1) {
           const observation = boundedSpaceObservation(snapshot, workspace, role, observed[0]);
           if (observation?.returnSpaceUuid && !observations.some(p => p.spaceUuid === observation.spaceUuid)) preparations.push(observation);

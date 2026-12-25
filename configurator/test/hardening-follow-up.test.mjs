@@ -4,7 +4,7 @@ import { starterConfig, compileV2, validateV2, remapTallLayout } from '../lib/co
 import { starterV3,validateV3 } from '../lib/config-v3.mjs';
 import { normalizeSnapshot, buildDesiredState, compareState, buildExecutionPlan,geometryMatches } from '../lib/state-engine.mjs';
 import { geometryForSpace, gridFrame } from '../lib/grid-geometry.mjs';
-import { discoverDisplays,discoverGridGeometry,applyNativeWindowFrames,discoverState } from '../lib/discovery.mjs';
+import { discoverDisplays,discoverGridGeometry,applyNativeWindowFrames,discoverState,spaceSlideInProgress } from '../lib/discovery.mjs';
 import { resolvePlanContext } from '../lib/live-plan.mjs';
 import { executePinnedWorkspace,executePinnedCleanup,executePinnedOrder,validatePlanObjects } from '../lib/pinned-executor.mjs';
 import { journalMutation,operationRecords } from '../lib/operation-journal.mjs';
@@ -172,6 +172,40 @@ test('native bounds replace stale yabai frames only for an exact unique ID and o
   assert.deepEqual(unmapped.missing,[]);assert.equal(unmapped.windows[0].frameVerified,false);
   assert.equal(geometryMatches(unmapped.windows[0],{frame:{x:0,y:0,w:1620,h:2025}},{grid:'1:1:0:0:1:1'}).comparable,false);
   assert.deepEqual(applyNativeWindowFrames([stale],null).windows,[stale]);
+});
+test('Space slide detection distinguishes translated desktops from ordinary off-screen windows', () => {
+  const displays = [{ index: 1, frame: { x: 0, w: 2304 } }, { index: 2, frame: { x: -1278, w: 1278 } }];
+  const spaces = [{ index: 1, 'is-visible': false }, { index: 4, 'is-visible': true }, { index: 10, 'is-visible': true }];
+  const editor = { display: 1, space: 1, subrole: 'AXStandardWindow', frontRank: 0, frame: { x: -3854, w: 1375 } };
+  const mail = { ...editor, space: 4, frontRank: 1, frame: { x: 2330, w: 1146 } };
+  const chat = { ...editor, display: 2, space: 10, frontRank: 2, frame: { x: -1274, w: 684 } };
+  const sliding = (...windows) => spaceSlideInProgress(displays, spaces, windows);
+  assert.equal(sliding(editor, mail, chat), true);
+  assert.equal(sliding(editor, chat), false);
+  assert.equal(sliding(editor, { ...mail, 'is-sticky': true }), false);
+  assert.equal(sliding({ ...editor, frontRank: undefined }, mail), false);
+  assert.equal(sliding({ ...editor, frame: { x: 924, w: 1375 } }, mail), false);
+});
+test('native UUIDs identify a MacBook panel consistently in compilation and scoped Auto', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'spacewright-panel-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const executable = join(directory, 'yabai');
+  const displays = [
+    { id: 10, index: 1, uuid: 'Wide' },
+    { id: 20, index: 2, uuid: 'Laptop' },
+    { id: 30, index: 3, uuid: 'Explicit', 'is-built-in': false }
+  ];
+  await writeFile(executable, `#!${process.execPath}\nconsole.log(JSON.stringify(${JSON.stringify(displays)}));\n`, { mode: 0o755 });
+  const desktop = { status: 'ready', builtInUuids: ['LAPTOP', 'EXPLICIT'] };
+  const inventory = await discoverDisplays({ executable, readDesktop: async () => desktop });
+  const scoped = await discoverGridGeometry(displays, [], {
+    gridScope: {}, run: async () => ({ code: 0, stdout: JSON.stringify({ desktop, displays, windows: [] }) })
+  });
+  assert.deepEqual(scoped, inventory.displays);
+  assert.deepEqual(scoped.map(d => d['is-built-in']), [undefined, true, false]);
+  assert.deepEqual(normalizeSnapshot({ displays: scoped }).displays.map(d => d.builtIn), [false, true, false]);
+  const locked = await discoverDisplays({ executable, readDesktop: async () => ({ ...desktop, status: 'session_locked' }) });
+  assert.deepEqual(locked.displays, displays);
 });
 test('native grid discovery keys padding by target Space UUID independently of focus',async()=>{
   const displays=[{id:1,index:1,uuid:'D',frame:{x:0,y:0,w:1620,h:2025}}],spaces=[{index:4,uuid:'A',display:1,'is-visible':true},{index:5,uuid:'B',display:1,'is-visible':false}];

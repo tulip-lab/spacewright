@@ -82,6 +82,20 @@ for (const setupId of ['single_wide', 'single_tall', 'wide_sidecar', 'tall_sidec
       assert.match(shown,new RegExp(setup.name.replaceAll('+','\\+')));
       assert.match(shown,/Ready/);
       assert.deepEqual(await tree(root),before);
+      if (setupId === 'wide_tall') {
+        const directory = join(stateRoot, 'service-recovery');
+        await mkdir(directory);
+        await writeFile(join(directory, '123-1234abcd.json'), JSON.stringify({ status: 'restart_attempted' }));
+        const interrupted = await tree(root);
+        await assert.rejects(run(['mode', 'auto', '--dry-run', '--json']), error => {
+          const { mutates, plan } = JSON.parse(error.stdout);
+          assert.equal(mutates, false);
+          assert.equal(plan.executable, false);
+          assert.ok(plan.blockers.some(item => item.checkpointId === '123-1234abcd'));
+          return true;
+        });
+        assert.deepEqual(await tree(root), interrupted);
+      }
       delete machine.topologySelections[topologyKey(describeDisplays({displays},machine))];
       await writeFile(join(stateRoot,'machine.json'),JSON.stringify(machine));
       await assert.rejects(run(['mode','auto','--dry-run']),e=>/confirm the current/.test(e.stderr));

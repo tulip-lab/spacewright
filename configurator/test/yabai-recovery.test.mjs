@@ -275,6 +275,33 @@ test('one service restart restores labels and settings by UUID after indexes cha
   assert.ok(!f.commands.some(a=>a[1]==='window' || a.includes('--destroy') || a.includes('--create')));
 });
 
+for (const scenario of ['dismissed', 'ownership changed', 'interrupted again']) {
+  test(`Auto resumes interrupted Space metadata recovery at most once: ${scenario}`, async () => {
+    const f = fixture();
+    let waits = 0;
+    f.dependencies.check = async () => {
+      if (f.commands.length && (!waits || scenario === 'interrupted again')) {
+        throw desktopStateError({ status: 'mission_control_active' });
+      }
+    };
+    f.dependencies.waitForOverviewExit = async () => {
+      waits++;
+      if (scenario === 'ownership changed') f.live.windows[0].space = 1;
+    };
+    const attempt = recoverYabai(f.dependencies);
+    if (scenario === 'dismissed') {
+      assert.equal((await attempt).status, 'completed');
+      assert.deepEqual(f.live.spaces.map(space => space.label), ['work', 'personal']);
+    } else {
+      await assert.rejects(attempt, scenario === 'interrupted again' ? /Mission Control/ : /ownership changed/);
+      assert.equal(f.checkpoint.status, 'restart_attempted');
+      assert.deepEqual(f.commands, [['--restart-service']]);
+    }
+    assert.equal(waits, 1);
+    assert.equal(f.commands.filter(args => args[0] === '--restart-service').length, 1);
+  });
+}
+
 test('conditional service recovery cancels if AX returns while checkpointing', async () => {
   const f = fixture();
   const persist = f.dependencies.persist;

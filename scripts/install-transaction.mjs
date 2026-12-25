@@ -1,4 +1,5 @@
 import { verifyInstallation } from './install-source-digest.mjs';
+import { discoverDisplays } from '../configurator/lib/discovery.mjs';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { lstat, mkdir, mkdtemp, readFile, readlink, realpath, rename, rm, symlink } from 'node:fs/promises';
@@ -202,8 +203,27 @@ async function prepare(release, files, planning, mode) {
       // Verify against the display census used by the actual Auto plan as well
       // as the fresh discovery performed by config-status.
       const planSnapshot = join(temp, 'plan-snapshot.json');
-      await atomicText(planSnapshot, JSON.stringify(preview.snapshot));
-      expected = JSON.parse(await compiled('compile', candidate, `--state-root=${stagedState}`, `--snapshot=${planSnapshot}`));
+      const compilePreview = async snapshot => {
+        await atomicText(planSnapshot, JSON.stringify(snapshot));
+        return JSON.parse(await compiled('compile', candidate, `--state-root=${stagedState}`, `--snapshot=${planSnapshot}`));
+      };
+      expected = await compilePreview(preview.snapshot);
+      const generated = JSON.parse(runtime).generated;
+      if (schema === 3 && !release.manifestDigest && generated.context_sha256 !== expected.generated.context_sha256
+          && generated.runtime_sha256 === expected.generated.runtime_sha256) {
+        // Legacy compilers hashed an omitted built-in flag differently from
+        // the false emitted by the planner. Confirm omission on the same panel.
+        const census = await discoverDisplays();
+        const legacy = structuredClone(preview.snapshot);
+        if (census.unavailable || census.displays.length !== legacy.displays.length) throw new Error('display census changed');
+        for (const display of legacy.displays) {
+          const raw = census.displays.find(d => d.uuid === display.uuid && d.index === display.index);
+          if (!raw || !isDeepStrictEqual(raw.frame, display.frame)
+              || (raw.builtIn ?? raw['is-built-in'] ?? false) !== display.builtIn) throw new Error('display census changed');
+          if (!Object.hasOwn(raw, 'is-built-in') && !Object.hasOwn(raw, 'builtIn')) delete display.builtIn;
+        }
+        if (!isDeepStrictEqual(legacy, preview.snapshot)) expected = await compilePreview(legacy);
+      }
     } catch (error) {
       throw new Error(`validation pending for ${release.packageVersion}: ${error.message}; rerun with a reliable confirmed desktop snapshot`);
     }
@@ -212,7 +232,7 @@ async function prepare(release, files, planning, mode) {
     if (status.current !== true || !verified.ok || document.generated.source_sha256 !== hash(source)
       || preview.dryRun !== true || preview.mutates !== false || preview.plan.executable !== true
       || preview.snapshot?.completeness !== 'complete') {
-      throw new Error(`validation pending for ${release.packageVersion}: runtime or read-only plan could not be verified`);
+      throw new Error(`validation pending for ${release.packageVersion}: ${verified.ok ? 'runtime or read-only plan could not be verified' : verified.detail}`);
     }
     return { files: { ...files, [runtimeName]: runtime }, generated: document.generated,
       plan: { id: preview.plan.planId, target: preview.plan.target, actionCount: preview.plan.actions?.length,

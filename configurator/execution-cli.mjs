@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { needsSpaceMoveCompatibility, prepareSpaceMove } from './lib/yabai-space-move.mjs';
 import { normalizeSnapshot } from './lib/state-engine.mjs';
 import { selectRole, WINDOWS_CHANGED, WINDOWS_CHANGED_EXIT } from './lib/window-policy.mjs';
 import { readFile } from 'node:fs/promises';
@@ -51,12 +52,13 @@ try {
     const createdSpaces=await readJson(createdFile,{});
     const discover = gridScope => discoverState(envelope.machine, { deadline, signal: abort.signal, gridScope });
     const discoverFocus=()=>discoverFocusState(envelope.machine,{deadline,signal:abort.signal});
-    const queryDesktop = () => readDesktopStatus({ deadline: Math.min(deadline, Date.now() + 1500), signal: abort.signal });
-    const checkDesktop = async () => {
+    const queryDesktop = (includeSpaces = false) => readDesktopStatus({ includeSpaces, deadline: Math.min(deadline, Date.now() + 1500), signal: abort.signal });
+    const checkDesktop = async (includeSpaces = false) => {
       if (!envelope.desktop) return;
-      const status = await queryDesktop();
+      const status = await queryDesktop(includeSpaces);
       const issue = desktopStateError(status, envelope.desktop.displayLayout);
       if (issue) throw issue;
+      return status;
     };
     const prepareCleanup = () => envelope.desktop && waitForDesktopReady(queryDesktop, {
       expectedLayout: envelope.desktop.displayLayout, delay: sleep
@@ -69,9 +71,16 @@ try {
       const discoverPostcondition = ['resize_window','move_window'].includes(intent.type)
         ? () => discover({ displayUuid: intent.targetDisplayUuid, spaceUuid: intent.spaceUuid })
         : () => discover({});
-      await checkDesktop();
+      const useAddition = intent.type === 'move_window' && needsSpaceMoveCompatibility;
+      const desktop = await checkDesktop(useAddition);
+      const move = useAddition && await prepareSpaceMove(desktop, intent, { deadline, signal: abort.signal });
+      if (move) intent = { ...intent, backend: move.backend, managedId: move.managedId };
       const result=await journalMutation({stateRoot,runId:operationRunId,intent:{...intent,arguments:arguments_,attempted:true},
         run: async () => {
+          if (move) {
+            await assertExecutionAllowed(stateRoot);
+            return move.run();
+          }
           try {
             return await runBounded(backend, arguments_, {
               deadline: Math.min(deadline, Date.now() + 3000), signal: abort.signal, onChild: lease.trackChild

@@ -92,7 +92,8 @@ end
 not string match -q '*workspace tall display not connected*' -- $doctor_output
 or exit 15
 
-set -l adaptive_source (jq '.workspaces.coding.configurations.wide.layout = {
+set -l adaptive_source (jq '.workspaces.coding.configurations.wide.activation = {type: "anyWindowPresent"}
+    | .workspaces.coding.configurations.wide.layout = {
     type: "adaptive",
     candidates: [{id: "full", direction: "columns",
         lanes: [{weight: 1, slots: [{weight: 1, roles: ["editor"]}]}]}]
@@ -104,7 +105,23 @@ printf '%s\n' "$adaptive_source" > "$config_root/config.v3.json"
 or exit 17
 workspace_config_check
 or exit 18
-workspace_config_plan spacewright_coding_wide | jq -e '.adaptive_layout == true and .layout == []' >/dev/null
+workspace_config_plan spacewright_coding_wide | jq -e '.adaptive_layout == true and .layout == [] and .activation.type == "anyWindowPresent"' >/dev/null
 or exit 19
+
+# A direct Fish call must hand this variant to the shared planner before any legacy mutations.
+function workspace_execution_owned
+    return 0
+end
+function workspace_config_plan
+    echo '{"activation":{"type":"anyWindowPresent"},"layout":[]}'
+end
+set -gx SPACEWRIGHT_PACKAGE_ROOT "$test_root/mock"
+mkdir -p "$SPACEWRIGHT_PACKAGE_ROOT/bin"
+printf '%s\n' '#!/bin/sh' 'echo "$@"' > "$SPACEWRIGHT_PACKAGE_ROOT/bin/spacewright"
+chmod +x "$SPACEWRIGHT_PACKAGE_ROOT/bin/spacewright"
+set -l delegated (workspace_run_configured spacewright_coding_wide)
+or exit 20
+test "$delegated" = "run spacewright_coding_wide"
+or exit 21
 
 echo "OK      v3 hardware setup, compiled runtime freshness, and Fish planning"

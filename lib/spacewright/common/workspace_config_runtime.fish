@@ -373,6 +373,20 @@ function workspace_run_configured --description "Run one validated configured wo
     set -l plan (workspace_config_plan "$workspace_id" | string collect)
     or return 1
     set -l activation_type (printf "%s\n" "$plan" | jq -r '.activation.type // "always"')
+    # Direct Fish calls must use the same planner as Auto for grouped windows and adaptive sizing.
+    if not set -q _flag_dry_run; and printf "%s\n" "$plan" | jq -e '
+        .activation.type == "anyWindowPresent" or .adaptive_layout == true or
+        any((.layout[], .primary_alone_layout[]?); .tileMany or .fit.growWithin or .expandWhenAbsent)
+    ' >/dev/null
+        if test "$SPACEWRIGHT_CONFIG_DISABLE" != 1; and test -x "$SPACEWRIGHT_PACKAGE_ROOT/bin/spacewright"
+            if test -r "$SPACEWRIGHT_CONFIG_ROOT/config.v3.json"; or test -r "$SPACEWRIGHT_CONFIG_ROOT/config.v2.json"
+                command "$SPACEWRIGHT_PACKAGE_ROOT/bin/spacewright" run "$workspace_id"
+                return $status
+            end
+        end
+        echo "[WARN] $workspace_id requires the shared v2/v3 execution plan" >&2
+        return 1
+    end
     if test "$activation_type" = windowPresent
         set -l activation_role (printf "%s\n" "$plan" | jq -r '.activation.role')
         set -l activation_app_key (__workspace_config_plan_app_key "$plan" "$activation_role")

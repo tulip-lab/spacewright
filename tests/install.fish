@@ -22,12 +22,16 @@ or exit 33
 not test -e "$unrelated_prefix/.spacewright-install-root"
 or exit 34
 
+# A restrictive shell mask must not change the executable bits hashed by the installer.
+set -l original_umask (umask)
+umask 077
 fish --no-config "$package_root/scripts/install.fish" \
     --source-root "$package_root" \
     --prefix "$install_root" \
     --fish-config-root "$fish_root" \
     --bin-root "$bin_root" >/dev/null
 or exit 1
+umask $original_umask
 
 test -L "$install_root/current"
 or exit 2

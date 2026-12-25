@@ -148,7 +148,85 @@ or below the original midpoint are proportionally remapped to the requested
 boundary. Full-screen regions and regions crossing the centre remain unchanged,
 so changing this value does not disturb floating control windows.
 
+### Cross-setup workspace shortcuts
+
+In v3, `settings.allWorkspaceShortcuts` includes all configured workspace
+shortcuts in the generated skhd fragment. This lets one reviewed fragment
+work across setups. The workspace command still requires that the target be
+available on the current confirmed setup. Setup-specific actions keep their
+usual filtering. Regenerate the fragment after changing the shortcut list.
+SpaceWright does not edit the user's top-level skhd configuration.
+
 ## Version 2 Contract
+
+### Shared windows and multiple instances
+
+Set `settings.respectModeOwnership` to `true` to make a workspace shortcut
+respect the active mode's selections. A standalone run still mutates only
+the requested workspace. It reserves roles owned by other active workspaces
+and excludes individual windows already claimed through a different app
+alias. Without this option, a standalone run selects independently.
+Native bundle metadata helps distinguish apps with the same display name.
+By default the selector keeps its app-name fallback when bundle metadata
+is unavailable. For aliases shared by distinct applications, set
+`apps.<id>.match.requireBundleId` to `true` and supply `bundleIds`. A missing
+identifier then leaves the window in place and produces a warning. A hidden
+or sticky window is ineligible for layout.
+
+Use `activation.type` of `anyWindowPresent` for a workspace that can be
+activated by any of its configured roles. Each role that may legitimately
+be absent should be optional. The runtime still checks required roles.
+
+The optional `settings.expansionShellBundleIds` list lets a verified,
+noninteractive background shell be ignored during expansion on an inactive
+Space. This requires a matching native bundle ID, verified bounds, no AX
+reference, no title or role, and no move or resize capability. Space
+cleanup still uses the full occupancy census.
+
+A canvas region for a `cardinality: "many"` role can set `tileMany: true`.
+SpaceWright tiles the selected windows inside that region along a fitting
+axis. If minimum sizes prevent tiling, it staggers them within the region
+and reports possible complete occlusion. Use a plain grid with optional
+minimum sizes. Absolute, grouped, fallback and aspect-ratio geometry cannot
+be combined with this option.
+
+An allowed overlap can still hide an entire window. The planner reports
+`window_layout_covered` for a region with no exclusive area. The JSON
+comparison also includes `visibility` for windows with native on-screen
+ordering. Its percentages estimate exposed rectangular area among observed
+normal windows, clipped to the union of usable screens. The report includes
+unrounded area and the exposed portion of the top 28 points as a title-bar
+estimate. Hidden Spaces, transparency and nonrectangular content cannot be
+assessed this way. Plans warn when less than one percent of a window is
+exclusive to it. The execution summary reports `retainedWindows` and
+`fullyPlaced` separately from verification of the executable actions. Raising a window alone does not change the
+reviewed plan ID.
+
+### Canvas window sizes
+
+In v3, a canvas grid without a `fit` policy inherits the selected app's
+`minimumWindowSize` when projected to v2. The selection includes runtime
+window overrides and AI routing. Explicit policies take precedence. To
+combine shared dimensions with a custom fallback, set `fit.minimumFrom`
+to the app key and override individual dimensions as needed.
+
+SpaceWright checks the destination Space's usable frame, padding and gap.
+Use a shared `fit.group` and a `fallbackGrid` for each panel that needs
+to switch together. A group of two adjoining full-row columns can trade
+width to meet both minimums before using the fallback. For a plain grid,
+`fit.growWithin` can name a larger bounded grid in which to accommodate the
+minimum size. For example, `2:1:0:1:1:1` limits growth to the bottom half.
+It cannot be combined with a group, fallback, aspect ratio or absolute
+placement. Growth uses the destination Space’s actual padding and gap.
+An infeasible required role blocks the plan. An
+infeasible optional role stays in place and appears in the warnings.
+
+Single-window grid roles with a fit policy in `generic_layout` can also
+use verified size observations. After a partially effective shrink, Auto
+checks for a stable window at the requested position, then uses the
+existing one-replan budget to try a fitting grid. Observations expire
+when the configuration, window identity, Space, display or usable area
+changes. A pinned plan never substitutes a different grid during the run.
 
 ### Adaptive workspace layouts
 

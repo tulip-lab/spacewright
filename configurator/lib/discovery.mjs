@@ -5,6 +5,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 const packageRoot=fileURLToPath(new URL('../..',import.meta.url));
 const execFileAsync=promisify(execFile);
 export const YABAI_QUERY_TIMEOUT_EXIT = 80;
@@ -81,6 +82,16 @@ export async function waitForDesktopReady(read, { delay, samples = 5, expectedLa
   throw last || desktopStateError({ status: 'display_settling' });
 }
 
+// Some yabai releases omit is-built-in even on laptops. Only use positive
+// native evidence for the same UUID and keep explicit provider values.
+const needsPanelKind = d => d.id && d.builtIn == null && d['is-built-in'] == null;
+function withNativePanels(displays, desktop) {
+  if (desktop?.status !== 'ready' || !Array.isArray(desktop.builtInUuids)) return displays;
+  const builtIn = new Set(desktop.builtInUuids.map(uuid => uuid.toUpperCase()));
+  return displays.map(d => needsPanelKind(d) && builtIn.has(d.uuid.toUpperCase())
+    ? { ...d, 'is-built-in': true } : d);
+}
+
 export async function discoverGridGeometry(displays,spaces,{executable='yabai',deadline=Date.now()+5000,signal,run=runReadOnly,onWindowFrames=()=>{},onDesktop=()=>{},gridScope=null}={}) {
   // Fixture/query providers may already supply geometry or omit native display
   // IDs. Native yabai always supplies IDs; its usable frame must be discovered.
@@ -89,6 +100,7 @@ export async function discoverGridGeometry(displays,spaces,{executable='yabai',d
   if (result.code) throw queryError(`usable display geometry unavailable: ${result.stderr}`, result.code);
   const native=JSON.parse(result.stdout);
   onDesktop(native.desktop);
+  displays = withNativePanels(displays, native.desktop);
   const screens=native.displays;
   if(!Array.isArray(screens))throw new Error('native display geometry is invalid');
   if(!Array.isArray(native.windows))throw new Error('native window geometry is invalid');
@@ -137,11 +149,16 @@ export async function discoverGridGeometry(displays,spaces,{executable='yabai',d
 export function applyNativeWindowFrames(windows,frames) {
   if(frames===null)return {windows,missing:[]}; // fixture provider without native IDs
   const missing=[];
+  const order = new Map(frames.filter(row => row.onScreen).map((row, i) => [row, i]));
   const resolved=windows.map(window=>{
     const candidates=frames.filter(f=>Number(f.id)===Number(window.id));
     const native=candidates.length===1 && Number(candidates[0].pid)===Number(window.pid)?candidates[0]:null;
     const valid=native && ['x','y','w','h'].every(k=>Number.isFinite(native.frame?.[k])) && native.frame.w>=0 && native.frame.h>=0;
     if(valid)return {...window,frame:native.frame,frameVerified:true,
+      ...(native.nativeBundleId && {nativeBundleId:native.nativeBundleId}),
+      ...(order.has(native) && {frontRank:order.get(native)}),
+      ...(native.orderedOut === true && window.role === 'AXWindow' && !window['is-hidden']
+        && !window['is-minimized'] && !window['is-native-fullscreen'] && { orderedOut: true }),
       ...(window.frame?.w === 0 && window.frame?.h === 0 && native.frame.w > 0 && native.frame.h > 0 && { axFrameUnavailable:true }) };
     // Noninteractive root/helper surfaces can be absent from WindowServer.
     // Movable windows used for layout cannot silently use cached AX bounds.
@@ -276,10 +293,11 @@ function protectUnconfirmedOccupancy(spaces, windows, nativeDesktop) {
   });
 }
 
-export async function discoverDisplays({ deadline = Date.now() + 10000, signal, executable = 'yabai', readDesktop } = {}) {
+export async function discoverDisplays({ deadline = Date.now() + 10000, signal, executable = 'yabai', readDesktop = readDesktopStatus } = {}) {
   const { queryCollection } = discoveryQueries(executable, deadline, signal, readDesktop);
   try {
-    const displays = await queryCollection('displays', 'display', 16);
+    let displays = await queryCollection('displays', 'display', 16);
+    if (displays.some(needsPanelKind)) displays = withNativePanels(displays, await readDesktop({ deadline, signal }));
     return { displays, completeness: 'complete', unavailable: false };
   } catch (error) {
     if (signal?.aborted) throw signal.reason || error;
@@ -296,7 +314,9 @@ export async function discoverFocusState(machine, { deadline, signal, executable
   const { queryCollection } = discoveryQueries(executable, deadline, signal);
   const capturedAt = new Date().toISOString();
   try {
-    const [displays, spaces] = await Promise.all([queryCollection('displays', 'display', 16), queryCollection('spaces', 'space', 64)]);
+    const [inventory, spaces] = await Promise.all([discoverDisplays({ deadline, signal, executable }), queryCollection('spaces', 'space', 64)]);
+    if (inventory.unavailable) throw Object.assign(new Error(inventory.message), { code: inventory.code });
+    const { displays } = inventory;
     const missingQueries = desktopRelations(displays, spaces);
     return normalizeSnapshot({ capturedAt, displays, spaces, windows: [], missingQueries,
       completeness: missingQueries.length ? 'partial' : 'complete',
@@ -308,7 +328,31 @@ export async function discoverFocusState(machine, { deadline, signal, executable
   }
 }
 
+// During a Space swipe WindowServer can mark several desktops on one
+// display as on-screen and return the animated strip's translated bounds.
+// A lone offscreen window is still eligible for ordinary recovery.
+export function spaceSlideInProgress(displays, spaces, windows) {
+  const standard = windows.filter(w => Number.isInteger(w.frontRank) && w.subrole === 'AXStandardWindow'
+    && !w['is-sticky'] && !w['is-minimized'] && !w['is-hidden']);
+  return displays.some(display => {
+    const group = standard.filter(w => w.display === display.index);
+    if (new Set(group.map(w => w.space)).size < 2) return false;
+    const bounds = display.frame;
+    return group.some(w => spaces.some(s => s.index === w.space && s['is-visible'] === false)
+      && (w.frame.x + w.frame.w <= bounds.x || w.frame.x >= bounds.x + bounds.w));
+  });
+}
+
 export async function discoverState(machine = {}, { deadline = Date.now() + 15000, signal, executable = 'yabai', gridScope = null } = {}) {
+  for (let attempt = 0; ; attempt++) {
+    const snapshot = await discoverStateOnce(machine, { deadline, signal, executable, gridScope });
+    if (attempt >= 2 || deadline - Date.now() < 500 || snapshot.missingQueries?.length !== 1
+        || snapshot.missingQueries[0] !== 'space_slide_in_progress') return snapshot;
+    await delay(180, undefined, { signal });
+  }
+}
+
+async function discoverStateOnce(machine, { deadline, signal, executable, gridScope }) {
   const capturedAt = new Date().toISOString();
   const { query, queryCollection } = discoveryQueries(executable, deadline, signal);
   // Keep the authoritative collections independently settled. Displays and
@@ -387,6 +431,9 @@ export async function discoverState(machine = {}, { deadline = Date.now() + 1500
   if (signal?.aborted) throw signal.reason || new Error('cancelled');
   const geometry=applyNativeWindowFrames(windows,nativeFrames);
   windows=geometry.windows;missingQueries.push(...geometry.missing);
+  if (nativeDesktop && !missingQueries.length && spaceSlideInProgress(displays, spaces, windows)) {
+    missingQueries.push('space_slide_in_progress');
+  }
   const pids = [...new Set(windows.map((w) => Number(w.pid)).filter((pid) => pid > 1))];
   const processes = await processIdentities(pids);
   windows = windows.map((w) => ({ ...w, processFingerprint: processes.get(Number(w.pid)) || null }));

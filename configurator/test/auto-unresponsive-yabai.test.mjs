@@ -1,11 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { generationDocument } from '../lib/config-store.mjs';
 import { describeDisplays, starterV3, topologyKey } from '../lib/config-v3.mjs';
 
 const exec = promisify(execFile);
@@ -208,7 +209,7 @@ if (args[1] === 'query') {
     if (error.code === 'ENOENT') return '';
     throw error;
   })).trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
-  return { state, save, run, read, mutations, stateRoot, stateFile };
+  return { state, save, run, read, mutations, stateRoot, stateFile, configRoot, packageRoot };
 }
 
 test('Auto restores an unresponsive service before planning and after layout without replaying verified resizes', { concurrency: true }, async t => {
@@ -423,5 +424,66 @@ test('cancellation after writing restart intent leaves a saved checkpoint and ne
   const entries = await readdir(root);
   assert.equal(entries.length, 1);
   assert.equal((await f.read(join(root, entries[0]))).status, 'saved');
+  assert.deepEqual(await f.mutations(), []);
+});
+
+test('live Auto refreshes stale runtime once and previews leave it untouched', async t => {
+  const f = await fixture(t);
+  const path = join(f.configRoot, 'generated', 'runtime.json');
+  await f.run('mode', 'auto', '--dry-run');
+  await assert.rejects(stat(path), { code: 'ENOENT' });
+  const first = await f.run('mode', 'auto');
+  assert.equal((await f.read(first.journal)).compiledRuntime, 'refreshed');
+  assert.equal((await f.run('config-status')).current, true);
+  const previous = await readFile(path, 'utf8');
+  const data = await f.read(f.stateFile);
+  data.displays[0].frame.w -= 100;
+  data.desktop.displayLayout = ['TALL:0.0:0.0:1100.0:1800.0:0.0'];
+  await writeFile(f.stateFile, JSON.stringify(data));
+  await f.run('mode', 'auto', '--recover-unresponsive-yabai', '--dry-run');
+  assert.equal(await readFile(path, 'utf8'), previous);
+  const changed = await f.run('mode', 'auto', '--recover-unresponsive-yabai');
+  assert.equal((await f.read(changed.journal)).compiledRuntime, 'refreshed');
+  assert.equal((await f.run('config-status')).current, true);
+  assert.notEqual(await readFile(path, 'utf8'), previous);
+  const before = await stat(path);
+  const unchanged = await f.run('apply', 'auto');
+  assert.equal((await f.read(unchanged.journal)).compiledRuntime, 'current');
+  assert.equal((await stat(path)).ino, before.ino);
+});
+
+test('Auto replaces a verified wide runtime after switching to a confirmed tall setup', async t => {
+  const f = await fixture(t);
+  const machineFile = join(f.stateRoot, 'machine.json');
+  const machine = await f.read(machineFile);
+  machine.displayBindings.wide = 'TALL';
+  machine.topologySelections['external:wide'] = 'single_wide';
+  await writeFile(machineFile, JSON.stringify(machine));
+  const source = await readFile(join(f.configRoot, 'config.v3.json'), 'utf8');
+  const wide = generationDocument(JSON.parse(source), {
+    machine, hardware: { modelIdentifier: 'Macmini9,1', family: 'mac_mini', productName: 'Mac mini' },
+    snapshot: { displays: [{ ...f.state.displays[0], frame: { x: 0, y: 0, w: 1800, h: 1200 } }] }
+  }, source);
+  assert.equal(wide.active_setup, 'single_wide');
+  const path = join(f.configRoot, 'generated', 'runtime.json');
+  await mkdir(join(f.configRoot, 'generated'));
+  await writeFile(path, JSON.stringify(wide));
+  await f.run('mode', 'auto', '--recover-unresponsive-yabai');
+  assert.equal((await f.read(path)).active_setup, 'single_tall');
+  assert.equal((await f.run('config-status')).current, true);
+  assert.deepEqual(await f.read(machineFile), machine);
+});
+
+test('Auto compile failure preserves the previous runtime and stops before layout', async t => {
+  const f = await fixture(t);
+  const path = join(f.configRoot, 'generated', 'runtime.json');
+  await mkdir(join(f.configRoot, 'generated'));
+  await writeFile(path, '{"active_setup":"single_wide"}');
+  const module = join(f.packageRoot, 'configurator/lib/config-store.mjs');
+  const src = await readFile(module, 'utf8');
+  await writeFile(module, src.replace('const runtime = config.version === 3 ?', "throw new Error('fixture compile failure'); const runtime = config.version === 3 ?"));
+  await assert.rejects(f.run('mode', 'auto', '--recover-unresponsive-yabai'), /fixture compile failure/);
+  assert.equal(await readFile(path, 'utf8'), '{"active_setup":"single_wide"}');
+  await assert.rejects(stat(join(f.configRoot, '.configuration-write')), { code: 'ENOENT' });
   assert.deepEqual(await f.mutations(), []);
 });
